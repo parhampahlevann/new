@@ -1,301 +1,1263 @@
 #!/usr/bin/env bash
-# Iran Tunnel Manager - Ubuntu 22.04/24.04+ (Debian-compatible)
-# Maps public TCP port(s) P on the Iran host -> 127.0.0.1:P on the abroad host.
-# No apt update/upgrade is run automatically; only missing dependencies are installed.
-#
-# Features:
-#   - 10 engines with full protocol selection:
-#       * GOST v3     (Direct / Reverse) : mtcp-yamux, mtcp-smux, tcp, ws, wss, mwss, tls, mtls, quic, kcp
-#       * Brook       (Reverse)          : ws, server (native), wss, quic (+ optional --withoutBrookProtocol)
-#       * Wstunnel    (Direct / Reverse) : wss (TLS), ws (plain WS for raw TCP comparison)
-#       * Ligolo-ng   (Direct / Reverse) : TUN + 240.0.0.1 + socat (with v0.8 autobind helper) / agent listener_add
-#       * Backhaul    (Direct)           : tcpmux, tcp, ws, wss, wsmux, wssmux (+ optional accept_udp)
-#       * FRP         (Direct / Reverse) : tcp, kcp, quic, websocket (Reverse uses stcp + local frpc + visitors)
-#       * Rathole     (Direct)           : tcp, websocket, noise
-#       * Chisel      (Direct / Reverse) : http, https (TLS)
-#       * WaterWall   (Direct / Reverse) : tcp, mux (multi-port HeaderClient/HeaderServer + Bridge)
-#       * Raw TCP     (Direct baseline)  : socat zero-overhead baseline for A/B comparison
-#   - Simultaneous IPv4 + IPv6 dual-stack binding ([::] when IPv6 active, 0.0.0.0 fallback)
-#   - Multi-profile support (run multiple tunnels or IPv4 + IPv6 paths side-by-side)
-#   - Full Benchmark & Diagnostics suite: RAM/CPU/FD snapshot, iperf3 single/multi-stream mux
-#     throughput + resource delta, TCP connect RTT/jitter probe, and long-lived stability soak test.
-set -Eeuo pipefail
-umask 077
+set -euo pipefail
 
-APP="iran-tunnel-manager"
-BASE="/etc/${APP}"
-PROFILES_DIR="${BASE}/profiles"
-BIN="/usr/local/bin"
-UNIT_PREFIX="itun-"
-LOG_DIR="/var/log/${APP}"
+# ==============================================================================
+# Iran-Kharej Dual-Core Tunnel Manager (Brook + Ligolo-ng)
+# Supports: Direct & Reverse, IPv4 / IPv6 / Simultaneous Dual-Stack,
+#           Comma-Separated Port Forwarding (P -> 127.0.0.1:P, TCP+UDP),
+#           Live Status Dashboard, Protocol Benchmark, and Clean Uninstall.
+# ==============================================================================
 
-RED='\033[0;31m'; GRN='\033[0;32m'; YLW='\033[1;33m'; CYN='\033[0;36m'; BLD='\033[1m'; RST='\033[0m'
-info(){ echo -e "${CYN}[*]${RST} $*"; }
-ok(){ echo -e "${GRN}[+]${RST} $*"; }
-warn(){ echo -e "${YLW}[!]${RST} $*"; }
-err(){ echo -e "${RED}[x]${RST} $*" >&2; }
-pause(){ read -r -p $'\nPress Enter to continue... ' _ || true; }
+TM_VERSION="1.0.0"
+CONF_DIR="${TM_CONF_DIR:-/etc/tunnel-mgr}"
+CERT_DIR="${CONF_DIR}/certs"
+CONFIG_FILE="${CONF_DIR}/config.env"
+STATE_FILE="${CONF_DIR}/active.state"
+LIB_DIR="${TM_LIB_DIR:-/usr/local/lib/tunnel-mgr}"
+RUN_DIR="${TM_RUN_DIR:-/run/tunnel-mgr}"
+BIN_DIR="${TM_BIN_DIR:-/usr/local/bin}"
+SYSTEMD_DIR="${TM_SYSTEMD_DIR:-/etc/systemd/system}"
+SYSCTL_FILE="${TM_SYSCTL_FILE:-/etc/sysctl.d/99-tunnel-mgr.conf}"
+SELF_BIN="${TM_SELF_BIN:-/usr/local/sbin/tunnel-mgr}"
 
-require_root(){ [[ ${EUID:-$(id -u)} -eq 0 ]] || { err 'Run this script as root.'; exit 1; }; }
-require_ubuntu(){
-  [[ -r /etc/os-release ]] || return 0
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  [[ ${ID:-} == ubuntu || ${ID_LIKE:-} == *debian* ]] || warn "This script targets Ubuntu/Debian; detected: ${PRETTY_NAME:-unknown}"
-}
+# Default runtime config values
+ROLE="${ROLE:-}"
+CORE="${CORE:-}"
+PROTOCOL="${PROTOCOL:-}"
+DIRECTION="${DIRECTION:-}"
+IP_MODE="${IP_MODE:-}"
+IRAN_IPV4="${IRAN_IPV4:-}"
+IRAN_IPV6="${IRAN_IPV6:-}"
+KHAREJ_IPV4="${KHAREJ_IPV4:-}"
+KHAREJ_IPV6="${KHAREJ_IPV6:-}"
+TUNNEL_PORT_V4="${TUNNEL_PORT_V4:-8443}"
+TUNNEL_PORT_V6="${TUNNEL_PORT_V6:-8444}"
+BROOK_SECRET="${BROOK_SECRET:-}"
+TLS_SNI="${TLS_SNI:-cdn.example.com}"
+CERT_MODE="${CERT_MODE:-selfsigned}"
+CUSTOM_CERT_PATH="${CUSTOM_CERT_PATH:-}"
+CUSTOM_KEY_PATH="${CUSTOM_KEY_PATH:-}"
+LIGOLO_FINGERPRINT="${LIGOLO_FINGERPRINT:-}"
+WS_HEADER="${WS_HEADER:-}"
+FWD_PORTS="${FWD_PORTS:-}"
+DUAL_STACK_POLICY="${DUAL_STACK_POLICY:-split}"
+GITHUB_MIRROR="${GITHUB_MIRROR:-}"
+ENABLE_BBR="${ENABLE_BBR:-1}"
 
-ensure_pkg(){
-  local p miss=()
-  for p in "$@"; do
-    case "$p" in
-      iproute2) command -v ip >/dev/null 2>&1 || miss+=("$p") ;;
-      ca-certificates) dpkg -s "$p" >/dev/null 2>&1 || miss+=("$p") ;;
-      *) command -v "$p" >/dev/null 2>&1 || miss+=("$p") ;;
-    esac
-  done
-  if ((${#miss[@]})); then
-    info "Installing missing package(s): ${miss[*]} (no apt update/upgrade)"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get install -y "${miss[@]}" || { err "Failed to install: ${miss[*]} (try 'apt-get update' manually if needed)."; return 1; }
+# Probed Ligolo flags
+LIGOLO_IGNORE_FLAG="${LIGOLO_IGNORE_FLAG:--ignore-cert}"
+LIGOLO_START_CMD="${LIGOLO_START_CMD:-tunnel_start}"
+LIGOLO_BIND_SUPPORTS_CERT="${LIGOLO_BIND_SUPPORTS_CERT:-0}"
+
+# ANSI Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+log_info() { printf "${CYAN}[INFO]${NC} %s\n" "$*"; }
+log_ok()   { printf "${GREEN}[OK]${NC}   %s\n" "$*"; }
+log_warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$*" >&2; }
+log_err()  { printf "${RED}[ERR]${NC}  %s\n" "$*" >&2; }
+
+require_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    log_err "This script must be run as root (sudo bash $0)."
+    exit 1
   fi
 }
 
-ensure_tools(){
-  ensure_pkg curl jq tar unzip openssl iproute2 ca-certificates python3
+detect_ssh_ports() {
+  local -a ports=()
+  local -A seen=()
+  local p cfg_file
+
+  if [[ -n "${SSH_CONNECTION:-}" ]]; then
+    p="$(awk '{print $4}' <<< "$SSH_CONNECTION" 2>/dev/null || true)"
+    if [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 )) && [[ -z "${seen[$((10#$p))]:-}" ]]; then
+      seen[$((10#$p))]=1
+      ports+=("$((10#$p))")
+    fi
+  fi
+
+  local -a cfg_files=("/etc/ssh/sshd_config")
+  if [[ -d /etc/ssh/sshd_config.d ]]; then
+    shopt -s nullglob
+    for cfg_file in /etc/ssh/sshd_config.d/*.conf; do
+      cfg_files+=("$cfg_file")
+    done
+    shopt -u nullglob
+  fi
+
+  for cfg_file in "${cfg_files[@]}"; do
+    [[ -r "$cfg_file" ]] || continue
+    while read -r p; do
+      if [[ "$p" =~ ^[0-9]+$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 )) && [[ -z "${seen[$((10#$p))]:-}" ]]; then
+        seen[$((10#$p))]=1
+        ports+=("$((10#$p))")
+      fi
+    done < <(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2}' "$cfg_file" 2>/dev/null || true)
+  done
+
+  if [[ "${#ports[@]}" -eq 0 ]]; then
+    echo "22"
+  else
+    echo "${ports[*]}"
+  fi
 }
 
-arch_tag(){
-  case "$(uname -m)" in
-    x86_64|amd64) echo amd64 ;;
-    aarch64|arm64) echo arm64 ;;
-    *) err "Unsupported CPU architecture: $(uname -m)"; return 1 ;;
+detect_ssh_port() {
+  local all
+  all="$(detect_ssh_ports)"
+  awk '{print $1}' <<< "$all"
+}
+
+normalize_ipv6() {
+  local ip="${1:-}"
+  ip="${ip#"${ip%%[![:space:]]*}"}"
+  ip="${ip%"${ip##*[![:space:]]}"}"
+  ip="${ip#[}"
+  ip="${ip%]}"
+  echo "$ip"
+}
+
+validate_ipv4() {
+  local ip="${1:-}"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS='.'
+  local -a octets
+  read -r -a octets <<< "$ip"
+  [[ "${#octets[@]}" -eq 4 ]] || return 1
+  local o
+  for o in "${octets[@]}"; do
+    [[ "$o" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+    (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
+  done
+  return 0
+}
+
+validate_ipv6() {
+  local raw="${1:-}"
+  local ip
+  ip="$(normalize_ipv6 "$raw")"
+  [[ -n "$ip" && "$ip" == *:* ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import ipaddress, sys; ipaddress.IPv6Address(sys.argv[1])' "$ip" >/dev/null 2>&1
+    return $?
+  fi
+  [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]] || return 1
+  local dbl_count
+  dbl_count="$(awk -F'::' '{print NF-1}' <<< "$ip")"
+  (( dbl_count <= 1 )) || return 1
+  return 0
+}
+
+format_host_port() {
+  local host="${1:-}" port="${2:-}"
+  if [[ "$host" == *:* ]]; then
+    local bare
+    bare="$(normalize_ipv6 "$host")"
+    echo "[${bare}]:${port}"
+  else
+    echo "${host}:${port}"
+  fi
+}
+
+parse_ports() {
+  local csv="${1:-}"
+  csv="${csv//[[:space:]]/}"
+  [[ -n "$csv" ]] || return 1
+  [[ "$csv" != ,* && "$csv" != *, && "$csv" != *,,* ]] || return 1
+
+  local IFS=','
+  local -a raw_tokens
+  read -r -a raw_tokens <<< "$csv"
+
+  local -A seen=()
+  local -a valid=()
+  local tok
+  for tok in "${raw_tokens[@]}"; do
+    [[ -n "$tok" ]] || return 1
+    [[ "$tok" =~ ^[0-9]+$ ]] || return 1
+    local num=$((10#$tok))
+    (( num >= 1 && num <= 65535 )) || return 1
+    if [[ -z "${seen[$num]:-}" ]]; then
+      seen["$num"]=1
+      valid+=("$num")
+    fi
+  done
+  [[ "${#valid[@]}" -gt 0 ]] || return 1
+  echo "${valid[*]}"
+}
+
+validate_disjoint_ports() {
+  local fwd_csv="${1:-}"
+  local tunnel_csv="${2:-}"
+  local ssh_ports_arg="${3:-$(detect_ssh_ports)}"
+
+  local tunnel_list ssh_p tp
+  tunnel_list="$(parse_ports "$tunnel_csv")" || {
+    log_err "Invalid tunnel port specification: '${tunnel_csv}'."
+    return 1
+  }
+
+  for tp in $tunnel_list; do
+    for ssh_p in $ssh_ports_arg; do
+      if (( tp == ssh_p )); then
+        log_err "Tunnel port ${tp} conflicts with active SSH port (${ssh_p})."
+        return 1
+      fi
+    done
+  done
+
+  # Kharej may pass empty fwd_csv; only validate fwd_csv when provided
+  [[ -n "$fwd_csv" ]] || return 0
+
+  local fwd_list fp
+  fwd_list="$(parse_ports "$fwd_csv")" || {
+    log_err "Invalid comma-separated port list: '${fwd_csv}'."
+    return 1
+  }
+
+  for fp in $fwd_list; do
+    for ssh_p in $ssh_ports_arg; do
+      if (( fp == ssh_p )); then
+        log_err "Forwarded port ${fp} conflicts with active SSH port (${ssh_p})."
+        return 1
+      fi
+    done
+    if (( (fp >= 41000 && fp <= 41099) || (fp >= 42000 && fp <= 42099) || fp == 11601 || fp == 11602 )); then
+      log_err "Forwarded port ${fp} conflicts with reserved internal relay ports (11601-11602, 41000-41099, 42000-42099)."
+      return 1
+    fi
+    for tp in $tunnel_list; do
+      if (( fp == tp )); then
+        log_err "Forwarded port ${fp} overlaps with tunnel transport port ${tp}."
+        return 1
+      fi
+    done
+  done
+  return 0
+}
+
+systemd_escape() {
+  local val="${1:-}"
+  val="${val//%/%%}"
+  val="${val//\\/\\\\}"
+  val="${val//\"/\\\"}"
+  printf '"%s"' "$val"
+}
+
+validate_core_protocol_direction() {
+  local core="${1:-}" protocol="${2:-}" direction="${3:-}"
+  case "$core" in
+    brook)
+      [[ "$direction" == "direct" ]] || return 1
+      case "$protocol" in
+        brook-native|brook-ws|brook-wss|brook-quic) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    ligolo)
+      case "${protocol}:${direction}" in
+        ligolo-tls:direct|ligolo-tls:reverse|ligolo-wss:reverse) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *)
+      return 1
+      ;;
   esac
 }
 
-# ---------------------------------------------------------------------------
-# IPv4 / IPv6 dual-stack helpers
-# ---------------------------------------------------------------------------
-has_ipv6(){
-  [[ -f /proc/net/if_inet6 ]] || return 1
-  local dis
-  dis="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 1)"
-  [[ "$dis" == "0" ]]
+load_config() {
+  local path="${1:-$CONFIG_FILE}"
+  if [[ -f "$path" ]]; then
+    # shellcheck source=/dev/null
+    source "$path"
+  fi
 }
 
-bind_host(){
-  if has_ipv6; then printf '[::]'; else printf '0.0.0.0'; fi
+save_config() {
+  local path="${1:-$CONFIG_FILE}"
+  mkdir -p "$(dirname "$path")"
+  (
+    umask 077
+    cat > "$path" <<EOF
+ROLE=$(printf '%q' "$ROLE")
+CORE=$(printf '%q' "$CORE")
+PROTOCOL=$(printf '%q' "$PROTOCOL")
+DIRECTION=$(printf '%q' "$DIRECTION")
+IP_MODE=$(printf '%q' "$IP_MODE")
+IRAN_IPV4=$(printf '%q' "$IRAN_IPV4")
+IRAN_IPV6=$(printf '%q' "$IRAN_IPV6")
+KHAREJ_IPV4=$(printf '%q' "$KHAREJ_IPV4")
+KHAREJ_IPV6=$(printf '%q' "$KHAREJ_IPV6")
+TUNNEL_PORT_V4=$(printf '%q' "$TUNNEL_PORT_V4")
+TUNNEL_PORT_V6=$(printf '%q' "$TUNNEL_PORT_V6")
+BROOK_SECRET=$(printf '%q' "$BROOK_SECRET")
+TLS_SNI=$(printf '%q' "$TLS_SNI")
+CERT_MODE=$(printf '%q' "$CERT_MODE")
+CUSTOM_CERT_PATH=$(printf '%q' "$CUSTOM_CERT_PATH")
+CUSTOM_KEY_PATH=$(printf '%q' "$CUSTOM_KEY_PATH")
+LIGOLO_FINGERPRINT=$(printf '%q' "$LIGOLO_FINGERPRINT")
+WS_HEADER=$(printf '%q' "$WS_HEADER")
+FWD_PORTS=$(printf '%q' "$FWD_PORTS")
+DUAL_STACK_POLICY=$(printf '%q' "$DUAL_STACK_POLICY")
+GITHUB_MIRROR=$(printf '%q' "$GITHUB_MIRROR")
+ENABLE_BBR=$(printf '%q' "$ENABLE_BBR")
+EOF
+  )
+  chmod 600 "$path"
 }
 
-bind_host_raw(){
-  if has_ipv6; then printf '::'; else printf '0.0.0.0'; fi
+detect_arch() {
+  local raw
+  raw="$(uname -m)"
+  case "$raw" in
+    x86_64|amd64) echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    *)
+      log_err "Unsupported CPU architecture: ${raw}"
+      return 1
+      ;;
+  esac
 }
 
-ensure_dualstack_ready(){
-  has_ipv6 || { warn 'Kernel IPv6 is disabled; binding IPv4 (0.0.0.0) only.'; return 0; }
-  local v
-  v="$(sysctl -n net.ipv6.bindv6only 2>/dev/null || echo unknown)"
-  if [[ "$v" == "1" ]]; then
-    warn 'net.ipv6.bindv6only is currently 1: [::] listeners will reject IPv4 traffic!'
-    read -r -p 'Set net.ipv6.bindv6only=0 now (recommended for IPv4+IPv6 dual-stack)? [Y/n]: ' ans
-    ans="${ans:-y}"
-    if [[ "${ans,,}" == y || "${ans,,}" == yes ]]; then
-      sysctl -w net.ipv6.bindv6only=0 >/dev/null
-      echo 'net.ipv6.bindv6only = 0' > "/etc/sysctl.d/99-${APP}.conf"
-      ok "Set net.ipv6.bindv6only=0 and persisted in /etc/sysctl.d/99-${APP}.conf."
+ensure_dependencies() {
+  local missing=()
+  local cmd pkg
+  local -A pkg_map=(
+    [curl]="curl"
+    [tar]="tar"
+    [gzip]="gzip"
+    [openssl]="openssl"
+    [ip]="iproute2"
+    [iptables]="iptables"
+    [socat]="socat"
+    [python3]="python3"
+    [ping]="iputils-ping"
+  )
+  for cmd in "${!pkg_map[@]}"; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      missing+=("${pkg_map[$cmd]}")
+    fi
+  done
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    log_info "Installing required packages: ${missing[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+  fi
+}
+
+build_download_url() {
+  local raw_url="${1:-}" mirror="${2:-}"
+  mirror="${mirror%/}"
+  if [[ -n "$mirror" ]]; then
+    echo "${mirror}/${raw_url}"
+  else
+    echo "$raw_url"
+  fi
+}
+
+is_executable_payload() {
+  local file_path="${1:-}"
+  [[ -s "$file_path" ]] || return 1
+  local magic
+  magic="$(LC_ALL=C head -c 4 "$file_path" 2>/dev/null || true)"
+  [[ "$magic" == $'\x7fELF' || "${magic:0:2}" == "#!" ]]
+}
+
+verify_binary_exec() {
+  local bin_path="${1:-}" check_flag="${2:---help}"
+  is_executable_payload "$bin_path" || return 1
+  chmod +x "$bin_path"
+  local out="" rc=0
+  out="$(timeout 5 "$bin_path" "$check_flag" 2>&1)" || rc=$?
+  if (( rc == 126 || rc == 127 )); then
+    return 1
+  fi
+  if [[ -z "$out" && rc -ne 0 ]]; then
+    return 1
+  fi
+  return 0
+}
+
+download_and_verify_binary() {
+  local url="${1:-}" dest="${2:-}" check_flag="${3:---help}"
+  local dest_dir tmpdir tmpfile
+  dest_dir="$(dirname "$dest")"
+  mkdir -p "$dest_dir"
+  tmpdir="$(mktemp -d -p "$dest_dir" .tm-dl-XXXXXX)"
+  tmpfile="${tmpdir}/payload.bin"
+
+  if ! curl -fSL --connect-timeout 15 --max-time 120 --speed-limit 1024 --speed-time 30 --retry 2 -o "$tmpfile" "$url"; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  if ! verify_binary_exec "$tmpfile" "$check_flag"; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  chmod 755 "$tmpfile"
+  mv -f "$tmpfile" "$dest"
+  rm -rf "$tmpdir"
+  return 0
+}
+
+resolve_github_latest_version() {
+  local repo="${1:-}" mirror="${2:-}" fallback="${3:-}"
+  local api_url tag=""
+  api_url="https://api.github.com/repos/${repo}/releases/latest"
+  tag="$(curl -fsSL --connect-timeout 10 --max-time 20 "$api_url" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+  if [[ -z "$tag" && -n "$mirror" ]]; then
+    local mirrored_api
+    mirrored_api="$(build_download_url "$api_url" "$mirror")"
+    tag="$(curl -fsSL --connect-timeout 10 --max-time 20 "$mirrored_api" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+  fi
+  if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)?$ ]]; then
+    tag="$fallback"
+  fi
+  echo "$tag"
+}
+
+install_brook() {
+  local mirror="${1:-$GITHUB_MIRROR}"
+  local arch raw_url url
+  arch="$(detect_arch)" || return 1
+  raw_url="https://github.com/txthinking/brook/releases/latest/download/brook_linux_${arch}"
+  url="$(build_download_url "$raw_url" "$mirror")"
+  log_info "Downloading Brook (${arch}) from ${url}..."
+  if download_and_verify_binary "$url" "${BIN_DIR}/brook" "-v"; then
+    log_ok "Brook installed at ${BIN_DIR}/brook ($("${BIN_DIR}/brook" -v 2>&1 | head -n1 || true))"
+  else
+    log_err "Failed to install Brook; existing binary (if any) was left untouched."
+    return 1
+  fi
+}
+
+install_ligolo() {
+  local mirror="${1:-$GITHUB_MIRROR}"
+  local arch tag ver tmpdir component raw_url url archive bin_found
+  arch="$(detect_arch)" || return 1
+  tag="$(resolve_github_latest_version "nicocha30/ligolo-ng" "$mirror" "v0.8.2")"
+  ver="${tag#v}"
+
+  mkdir -p "$BIN_DIR"
+  tmpdir="$(mktemp -d -p "$BIN_DIR" .tm-ligolo-XXXXXX)"
+
+  for component in proxy agent; do
+    raw_url="https://github.com/nicocha30/ligolo-ng/releases/download/${tag}/ligolo-ng_${component}_${ver}_linux_${arch}.tar.gz"
+    url="$(build_download_url "$raw_url" "$mirror")"
+    archive="${tmpdir}/${component}.tar.gz"
+    log_info "Downloading Ligolo-ng ${component} (${tag}, ${arch})..."
+    if ! curl -fSL --connect-timeout 15 --max-time 120 --speed-limit 1024 --speed-time 30 --retry 2 -o "$archive" "$url"; then
+      rm -rf "$tmpdir"
+      log_err "Failed to download Ligolo-ng ${component} from ${url}; existing binaries untouched."
+      return 1
+    fi
+    mkdir -p "${tmpdir}/extract-${component}"
+    if ! tar -xzf "$archive" -C "${tmpdir}/extract-${component}" 2>/dev/null; then
+      rm -rf "$tmpdir"
+      log_err "Corrupted archive for Ligolo-ng ${component}; existing binaries untouched."
+      return 1
+    fi
+    bin_found="$(find "${tmpdir}/extract-${component}" -maxdepth 2 -type f \( -name "$component" -o -name "ligolo-${component}" \) | head -n1 || true)"
+    if [[ -z "$bin_found" ]] || ! verify_binary_exec "$bin_found" "-h"; then
+      rm -rf "$tmpdir"
+      log_err "Binary '${component}' verification failed; existing binaries untouched."
+      return 1
+    fi
+    chmod 755 "$bin_found"
+    mv -f "$bin_found" "${tmpdir}/staged-${component}"
+  done
+
+  # Atomic same-filesystem install only after BOTH binaries pass verification
+  mv -f "${tmpdir}/staged-proxy" "${BIN_DIR}/ligolo-proxy"
+  mv -f "${tmpdir}/staged-agent" "${BIN_DIR}/ligolo-agent"
+  rm -rf "$tmpdir"
+  log_ok "Ligolo-ng proxy & agent (${tag}) installed at ${BIN_DIR}/ligolo-{proxy,agent}"
+  probe_ligolo_flags "${BIN_DIR}/ligolo-proxy" "${BIN_DIR}/ligolo-agent"
+}
+
+probe_ligolo_flags() {
+  local proxy_bin="${1:-${BIN_DIR}/ligolo-proxy}"
+  local agent_bin="${2:-${BIN_DIR}/ligolo-agent}"
+  local agent_help="" proxy_help=""
+
+  if [[ -x "$agent_bin" ]]; then
+    agent_help="$("$agent_bin" -h 2>&1 || true)"
+    if grep -q -- "-ignorecert" <<< "$agent_help"; then
+      LIGOLO_IGNORE_FLAG="-ignorecert"
     else
-      warn 'Kept net.ipv6.bindv6only=1; IPv4 clients may not reach [::] listeners.'
+      LIGOLO_IGNORE_FLAG="-ignore-cert"
+    fi
+    if grep -q -- "-certfile" <<< "$agent_help"; then
+      LIGOLO_BIND_SUPPORTS_CERT="1"
+    else
+      LIGOLO_BIND_SUPPORTS_CERT="0"
+    fi
+  fi
+
+  if [[ -x "$proxy_bin" ]]; then
+    proxy_help="$("$proxy_bin" -h 2>&1 || true)"
+    if grep -q "tunnel_start" <<< "$proxy_help"; then
+      LIGOLO_START_CMD="tunnel_start"
+    elif grep -qE '(^|[[:space:]])start([[:space:]]|$)' <<< "$proxy_help"; then
+      LIGOLO_START_CMD="start"
+    else
+      # Default to v0.8+ tunnel_start; ligolo-ctl.py auto-falls back to start bidirectionally
+      LIGOLO_START_CMD="tunnel_start"
     fi
   fi
 }
 
-# ---------------------------------------------------------------------------
-# GitHub release downloader (handles archives AND raw binaries like Brook)
-# ---------------------------------------------------------------------------
-gh_release_install(){
-  local repo="$1" pattern="$2" wanted="$3" dest="$4"
-  local owner_marker="$BASE/.owns-$(basename "$dest")"
-  if [[ -e "$dest" && ! -e "$owner_marker" ]]; then
-    warn "$dest already exists and is not managed by ${APP}; leaving it untouched."
-    return 0
+ensure_tls_certs() {
+  local certs_dir="${1:-$CERT_DIR}" sni="${2:-cdn.example.com}" prefix="${3:-ligolo}"
+  mkdir -p "$certs_dir"
+  local crt="${certs_dir}/${prefix}.crt"
+  local key="${certs_dir}/${prefix}.key"
+  if [[ ! -s "$crt" || ! -s "$key" ]]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+      -nodes -days 3650 \
+      -keyout "$key" -out "$crt" \
+      -subj "/CN=${sni}" \
+      -addext "subjectAltName=DNS:${sni}" >/dev/null 2>&1
+    chmod 600 "$key"
+    chmod 644 "$crt"
   fi
+}
 
-  local tmp api url asset found=""
-  tmp="$(mktemp -d)"
-  api="https://api.github.com/repos/${repo}/releases/latest"
-  info "Fetching latest release metadata from ${repo} ..."
-  url="$(curl -fsSL --retry 3 --connect-timeout 15 "$api" | jq -r --arg re "$pattern" '.assets[]? | select(.name | test($re; "i")) | .browser_download_url' | head -n1 || true)"
-  if [[ -z "$url" || "$url" == null ]]; then
-    rm -rf "$tmp"
-    err "No matching release asset found for ${repo} (regex: ${pattern})."
-    return 1
-  fi
-  info "Downloading $(basename "$url") ..."
-  asset="$tmp/$(basename "$url")"
-  if ! curl -fL --retry 3 --connect-timeout 20 "$url" -o "$asset"; then
-    rm -rf "$tmp"
-    err "Download failed: ${url}"
-    return 1
-  fi
+get_cert_sha256() {
+  local cert_path="${1:-}"
+  [[ -r "$cert_path" ]] || return 1
+  openssl x509 -in "$cert_path" -noout -fingerprint -sha256 \
+    | sed 's/.*=//' \
+    | tr -d ':[:space:]' \
+    | tr '[:upper:]' '[:lower:]'
+}
 
-  case "$asset" in
-    *.tar.gz|*.tgz) tar -xzf "$asset" -C "$tmp" ;;
-    *.tar.xz)       tar -xJf "$asset" -C "$tmp" ;;
-    *.zip)          unzip -oq "$asset" -d "$tmp" ;;
-    *.gz)
-      gzip -dc "$asset" > "$tmp/$wanted"
-      chmod 0755 "$tmp/$wanted"
+apply_sysctl_tuning() {
+  local sysctl_file="${1:-$SYSCTL_FILE}"
+  mkdir -p "$(dirname "$sysctl_file")"
+  local bbr_block=""
+  if [[ "${ENABLE_BBR:-1}" == "1" ]]; then
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+      bbr_block=$'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n'
+    fi
+  fi
+  cat > "$sysctl_file" <<EOF
+# Managed by tunnel-manager.sh
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+${bbr_block}
+EOF
+  chmod 644 "$sysctl_file"
+  sysctl --system >/dev/null 2>&1 || sysctl -p "$sysctl_file" >/dev/null 2>&1 || true
+}
+
+render_ligolo_ctl() {
+  local dest_path="${1:-${LIB_DIR}/ligolo-ctl.py}"
+  mkdir -p "$(dirname "$dest_path")"
+  cat > "$dest_path" <<'PYEOF'
+#!/usr/bin/env python3
+"""Headless PTY supervisor for ligolo-proxy (Reverse & Direct/Bind modes)."""
+
+import argparse
+import fcntl
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def run_cmd(cmd):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def ensure_tun_ready(iface, route_table):
+    r1 = run_cmd(["ip", "tuntap", "add", "user", "root", "mode", "tun", iface])
+    if r1.returncode != 0 and "exists" not in r1.stderr.lower() and "busy" not in r1.stderr.lower():
+        sys.stderr.write(f"[ligolo-ctl] tun add note ({iface}): {r1.stderr.strip()}\n")
+    r2 = run_cmd(["ip", "link", "set", iface, "up"])
+    if r2.returncode != 0:
+        sys.stderr.write(f"[ligolo-ctl] link up failed ({iface}): {r2.stderr.strip()}\n")
+    route_cmd = ["ip", "route", "replace", "240.0.0.1/32", "dev", iface]
+    if route_table and route_table != "main":
+        route_cmd.extend(["table", str(route_table)])
+    r3 = run_cmd(route_cmd)
+    if r3.returncode != 0:
+        sys.stderr.write(f"[ligolo-ctl] route replace note ({iface}): {r3.stderr.strip()}\n")
+
+
+def write_status(status_file, state, iface, detail=""):
+    if not status_file:
+        return
+    os.makedirs(os.path.dirname(status_file), exist_ok=True)
+    tmp = f"{status_file}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(f"STATE={state}\nIFACE={iface}\nUPDATED={int(time.time())}\nDETAIL={detail}\n")
+    os.replace(tmp, status_file)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Ligolo-ng PTY controller")
+    parser.add_argument("--proxy-bin", required=True)
+    parser.add_argument("--laddr", required=True)
+    parser.add_argument("--cert", default="")
+    parser.add_argument("--key", default="")
+    parser.add_argument("--require-cert", action="store_true")
+    parser.add_argument("--iface", required=True)
+    parser.add_argument("--route-table", default="main")
+    parser.add_argument("--mode", choices=["reverse", "direct"], required=True)
+    parser.add_argument("--connect-target", default="")
+    parser.add_argument("--start-cmd", default="tunnel_start")
+    parser.add_argument("--status-file", default="")
+    args = parser.parse_args()
+
+    ensure_tun_ready(args.iface, args.route_table)
+    write_status(args.status_file, "STARTING", args.iface, args.laddr)
+
+    proxy_cmd = [args.proxy_bin, "-laddr", args.laddr]
+    if args.cert and args.key:
+        if os.path.isfile(args.cert) and os.path.isfile(args.key):
+            proxy_cmd.extend(["-certfile", args.cert, "-keyfile", args.key])
+        elif args.require_cert:
+            sys.stderr.write(f"[ligolo-ctl] Missing required TLS cert/key: {args.cert} / {args.key}\n")
+            write_status(args.status_file, "ERROR", args.iface, "Missing TLS cert/key")
+            return 1
+        else:
+            proxy_cmd.append("-selfcert")
+    else:
+        proxy_cmd.append("-selfcert")
+
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    proc = subprocess.Popen(
+        proxy_cmd,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    stop_requested = False
+
+    def handle_sig(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    buf = ""
+    initialized = False
+    connected = False
+    active_start_cmd = args.start_cmd or "tunnel_start"
+    switched_start_cmd = False
+    pending_actions = []
+    last_connect_try = 0.0
+
+    def send_line(text):
+        os.write(master_fd, (text + "\r").encode("utf-8"))
+
+    while not stop_requested:
+        now = time.monotonic()
+        for due, action in list(pending_actions):
+            if now >= due:
+                pending_actions.remove((due, action))
+                if action == "iface":
+                    send_line(f"interface_create --name {args.iface}")
+                elif action == "session":
+                    send_line("session")
+                elif action == "enter":
+                    os.write(master_fd, b"\r")
+                elif action == "start":
+                    send_line(f"{active_start_cmd} --tun {args.iface}")
+                elif action == "route":
+                    ensure_tun_ready(args.iface, args.route_table)
+
+        if initialized and args.mode == "direct" and not connected and args.connect_target:
+            if now - last_connect_try >= 8.0:
+                last_connect_try = now
+                write_status(args.status_file, "CONNECTING", args.iface, args.connect_target)
+                send_line(f"connect_agent --ip {args.connect_target} --ignore-cert")
+
+        if proc.poll() is not None:
+            break
+
+        rlist, _, _ = select.select([master_fd], [], [], 0.25)
+        if master_fd not in rlist:
+            continue
+
+        try:
+            chunk = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+        except OSError:
+            break
+        if not chunk:
+            break
+
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+        clean = ANSI_RE.sub("", chunk)
+        buf = (buf + clean)[-8192:]
+        low_buf = buf.lower()
+
+        if not initialized and ("ligolo-ng" in low_buf or "»" in buf):
+            initialized = True
+            pending_actions.append((now + 0.2, "iface"))
+            if args.mode == "reverse":
+                write_status(args.status_file, "LISTENING", args.iface, args.laddr)
+
+        if "agent joined" in low_buf:
+            idx = low_buf.rfind("agent joined")
+            buf = buf[idx + len("agent joined"):]
+            low_buf = buf.lower()
+            connected = True
+            pending_actions.clear()
+            write_status(args.status_file, "CONNECTED", args.iface, "Agent joined")
+            pending_actions.append((now + 0.5, "session"))
+            pending_actions.append((now + 1.1, "enter"))
+            pending_actions.append((now + 1.7, "start"))
+            pending_actions.append((now + 2.4, "route"))
+
+        if "unknown command" in low_buf and not switched_start_cmd:
+            idx = low_buf.rfind("unknown command")
+            buf = buf[idx + len("unknown command"):]
+            low_buf = buf.lower()
+            switched_start_cmd = True
+            active_start_cmd = "start" if active_start_cmd == "tunnel_start" else "tunnel_start"
+            pending_actions.append((now + 0.2, "start"))
+
+        if "agent dropped" in low_buf or "connection closed" in low_buf:
+            for marker in ("agent dropped", "connection closed"):
+                if marker in low_buf:
+                    idx = low_buf.rfind(marker)
+                    buf = buf[idx + len(marker):]
+                    low_buf = buf.lower()
+            connected = False
+            pending_actions.clear()
+            write_status(args.status_file, "DISCONNECTED", args.iface, "Waiting for peer")
+
+    write_status(args.status_file, "STOPPED", args.iface, "Exited")
+    try:
+        os.close(master_fd)
+    except OSError:
+        pass
+    try:
+        return proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PYEOF
+  chmod 755 "$dest_path"
+}
+
+_build_brook_relay_server_args() {
+  local kharej_ip="${1:-}" tport="${2:-}"
+  local ep
+  ep="$(format_host_port "$kharej_ip" "$tport")"
+  case "$PROTOCOL" in
+    brook-native)
+      echo "-s ${ep}"
       ;;
-    *)
-      # Raw executable binary (e.g. brook_linux_amd64)
-      chmod 0755 "$asset"
-      found="$asset"
+    brook-ws)
+      echo "-s ws://${ep}/ws"
+      ;;
+    brook-wss)
+      local tls_flag="--insecure"
+      if [[ "$CERT_MODE" == "custom" && -n "$CUSTOM_CERT_PATH" ]]; then
+        tls_flag="--ca $(systemd_escape "$CUSTOM_CERT_PATH")"
+      fi
+      echo "-s wss://${TLS_SNI}:${tport}/ws --address ${ep} ${tls_flag}"
+      ;;
+    brook-quic)
+      local q_flag="--insecure"
+      if [[ "$CERT_MODE" == "custom" && -n "$CUSTOM_CERT_PATH" ]]; then
+        q_flag="--ca $(systemd_escape "$CUSTOM_CERT_PATH")"
+      fi
+      echo "-s quic://${TLS_SNI}:${tport} --address ${ep} ${q_flag}"
       ;;
   esac
+}
 
-  if [[ -z "$found" && -n "$wanted" ]]; then
-    found="$(find "$tmp" -type f -iname "$wanted" -perm /111 2>/dev/null | head -n1 || true)"
-    [[ -n "$found" ]] || found="$(find "$tmp" -type f -iname "$wanted" 2>/dev/null | head -n1 || true)"
+_build_brook_server_cmd() {
+  local listen_addr="${1:-}" tport="${2:-}"
+  local cert_file="${CERT_DIR}/brook.crt"
+  local key_file="${CERT_DIR}/brook.key"
+  if [[ "$CERT_MODE" == "custom" && -n "$CUSTOM_CERT_PATH" && -n "$CUSTOM_KEY_PATH" ]]; then
+    cert_file="$CUSTOM_CERT_PATH"
+    key_file="$CUSTOM_KEY_PATH"
   fi
-  if [[ -z "$found" ]]; then
-    found="$(find "$tmp" -type f -perm /111 ! -name '*.sh' ! -name '*.so*' 2>/dev/null | head -n1 || true)"
-  fi
-  if [[ -z "$found" ]]; then
-    rm -rf "$tmp"
-    err "Could not locate binary inside $(basename "$url")."
-    return 1
-  fi
+  local esc_secret esc_cert esc_key
+  esc_secret="$(systemd_escape "$BROOK_SECRET")"
+  esc_cert="$(systemd_escape "$cert_file")"
+  esc_key="$(systemd_escape "$key_file")"
 
-  install -m 0755 "$found" "$dest"
-  touch "$owner_marker"
-  rm -rf "$tmp"
-  ok "Installed: $dest"
+  case "$PROTOCOL" in
+    brook-native)
+      echo "${BIN_DIR}/brook server -l ${listen_addr} -p ${esc_secret}"
+      ;;
+    brook-ws)
+      echo "${BIN_DIR}/brook wsserver -l ${listen_addr} -p ${esc_secret} --path /ws"
+      ;;
+    brook-wss)
+      if [[ "$CERT_MODE" == "acme" ]]; then
+        echo "${BIN_DIR}/brook wssserver --domainaddress ${TLS_SNI}:${tport} -p ${esc_secret} --path /ws"
+      else
+        echo "${BIN_DIR}/brook wssserver --domainaddress ${TLS_SNI}:${tport} -p ${esc_secret} --path /ws --cert ${esc_cert} --certkey ${esc_key}"
+      fi
+      ;;
+    brook-quic)
+      if [[ "$CERT_MODE" == "acme" ]]; then
+        echo "${BIN_DIR}/brook quicserver --domainaddress ${TLS_SNI}:${tport} -p ${esc_secret}"
+      else
+        echo "${BIN_DIR}/brook quicserver --domainaddress ${TLS_SNI}:${tport} -p ${esc_secret} --cert ${esc_cert} --certkey ${esc_key}"
+      fi
+      ;;
+  esac
 }
 
-random_token(){ openssl rand -hex 24; }
+render_brook_units() {
+  local systemd_dir="${1:-$SYSTEMD_DIR}"
+  local lib_dir="${2:-$LIB_DIR}"
+  mkdir -p "$systemd_dir" "$lib_dir"
 
-generate_self_cert(){
-  local crt="$1" key="$2" cn="${3:-Tunnel-Node}"
-  openssl req -x509 -nodes -newkey rsa:2048 -keyout "$key" -out "$crt" -days 825 -subj "/CN=${cn}" >/dev/null 2>&1
-  chmod 600 "$key"; chmod 644 "$crt"
-}
+  local esc_secret
+  esc_secret="$(systemd_escape "$BROOK_SECRET")"
 
-# ---------------------------------------------------------------------------
-# Input validation & normalization
-# ---------------------------------------------------------------------------
-strip_host_wrappers(){
-  local h="$1"
-  h="${h#http://}"; h="${h#https://}"; h="${h#ws://}"; h="${h#wss://}"
-  h="${h%%/*}"
-  h="${h#[}"; h="${h%]}"
-  printf '%s' "$h"
-}
+  if [[ "$ROLE" == "kharej" ]]; then
+    local stacks=()
+    if [[ "$IP_MODE" == "both" ]]; then
+      if [[ "$TUNNEL_PORT_V4" == "$TUNNEL_PORT_V6" ]] || [[ "$PROTOCOL" == "brook-wss" || "$PROTOCOL" == "brook-quic" ]]; then
+        if [[ "$TUNNEL_PORT_V4" == "$TUNNEL_PORT_V6" ]]; then
+          stacks=("dual")
+        else
+          stacks=("v4" "v6")
+        fi
+      else
+        stacks=("v4" "v6")
+      fi
+    elif [[ "$IP_MODE" == "v4" ]]; then
+      stacks=("v4")
+    else
+      stacks=("v6")
+    fi
 
-validate_remote_host(){
-  local h
-  h="$(strip_host_wrappers "$1")"
-  [[ -n "$h" ]] || { err 'Host address cannot be empty.'; return 1; }
-  if [[ "$h" == *:* ]]; then
-    # Must contain >= 2 colons for IPv6 (reject accidental host:port or 1.2.3.4:7000)
-    [[ "$h" == *:*:* ]] || { err 'Enter only the IP or hostname without a :port suffix.'; return 1; }
-    [[ "$h" =~ ^[0-9A-Fa-f:.%A-Za-z0-9_-]+$ ]] || { err 'Invalid IPv6 address.'; return 1; }
-  else
-    [[ "$h" =~ ^[A-Za-z0-9.-]+$ && "$h" != .* && "$h" != *..* && "$h" != *.-* && "$h" != *-. ]] || {
-      err 'Invalid IPv4 address or hostname.'
-      return 1
-    }
-  fi
-}
-
-normalize_host(){
-  local h
-  h="$(strip_host_wrappers "$1")"
-  if [[ "$h" == *:* ]]; then printf '[%s]' "$h"; else printf '%s' "$h"; fi
-}
-
-normalize_host_raw(){
-  strip_host_wrappers "$1"
-}
-
-validate_token(){
-  [[ "$1" =~ ^[A-Za-z0-9._-]{12,128}$ ]] || { err 'Invalid token; use 12-128 characters of letters, digits, . _ -'; return 1; }
-}
-
-valid_port(){ [[ "$1" =~ ^[0-9]+$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
-
-parse_ports(){
-  local raw="$1" p
-  raw="${raw// /}"
-  [[ -n "$raw" ]] || { err 'Enter at least one port.'; return 1; }
-  IFS=',' read -r -a PORT_ARRAY <<< "$raw"
-  local -A seen=()
-  local i
-  for i in "${!PORT_ARRAY[@]}"; do
-    p="${PORT_ARRAY[$i]}"
-    valid_port "$p" || { err "Invalid port: $p"; return 1; }
-    p="$((10#$p))"
-    [[ -z ${seen[$p]+x} ]] || { err "Duplicate port: $p"; return 1; }
-    seen[$p]=1
-    PORT_ARRAY[$i]="$p"
-  done
-  PORTS_CSV="$(IFS=,; echo "${PORT_ARRAY[*]}")"
-}
-
-validate_profile_name(){
-  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]] || {
-    err 'Profile name must be 1-24 chars: lowercase letters, digits, - or _ (starting with letter/digit).'
-    return 1
-  }
-}
-
-# Check if TCP/UDP port is already listening locally
-check_port_conflicts(){
-  local proto="$1"; shift
-  local p busy=() line
-  local ss_flag="-lntH"
-  [[ "$proto" == udp ]] && ss_flag="-lnuH"
-  local listening
-  listening="$(ss $ss_flag 2>/dev/null || true)"
-  for p in "$@"; do
-    line="$(printf '%s\n' "$listening" | awk -v port="$p" '$4 ~ ("(^|:)" port "$") {print; exit}')"
-    [[ -n "$line" ]] && busy+=("${p}/${proto} -> ${line}")
-  done
-  if ((${#busy[@]})); then
-    warn 'Port conflict(s) detected on this host:'
-    for line in "${busy[@]}"; do echo "  $line"; done
-    read -r -p 'Continue anyway (e.g., if replacing this same profile)? [y/N]: ' ans
-    [[ "${ans,,}" == y || "${ans,,}" == yes ]] || return 1
-  fi
-}
-
-# ---------------------------------------------------------------------------
-# Systemd unit & profile state management
-# ---------------------------------------------------------------------------
-declare -a CURRENT_UNITS=()
-
-make_unit_with_workdir(){
-  local workdir="$1" name="$2"; shift 2
-  local runfile="${workdir}/${name}.sh" unit="/etc/systemd/system/${name}.service"
-  mkdir -p "$workdir"
-  {
-    echo '#!/usr/bin/env bash'
-    echo 'set -Eeuo pipefail'
-    printf 'exec'
-    local arg
-    for arg in "$@"; do printf ' %q' "$arg"; done
-    printf '\n'
-  } > "$runfile"
-  chmod 700 "$runfile"
-  cat > "$unit" <<EOF
+    local st listen_addr tport exec_cmd
+    for st in "${stacks[@]}"; do
+      if [[ "$st" == "v4" ]]; then
+        tport="$TUNNEL_PORT_V4"
+        listen_addr="0.0.0.0:${tport}"
+      elif [[ "$st" == "v6" ]]; then
+        tport="$TUNNEL_PORT_V6"
+        # Use [::] wildcard rather than literal IPv6 so 1:1 NATed VPSs do not EADDRNOTAVAIL
+        listen_addr="[::]:${tport}"
+      else
+        tport="$TUNNEL_PORT_V4"
+        listen_addr="[::]:${tport}"
+      fi
+      exec_cmd="$(_build_brook_server_cmd "$listen_addr" "$tport")"
+      cat > "${systemd_dir}/tm-brook-server@${st}.service" <<EOF
 [Unit]
-Description=Iran Tunnel Manager - ${name}
+Description=Tunnel Manager Brook Server (${PROTOCOL} - ${st})
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=${workdir}
-ExecStart=/bin/bash ${runfile}
+ExecStart=${exec_cmd}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      chmod 644 "${systemd_dir}/tm-brook-server@${st}.service"
+    done
+    return 0
+  fi
+
+  # Iran role: create per-port relay units
+  local ports_str
+  ports_str="$(parse_ports "$FWD_PORTS")"
+  local -a ports
+  read -r -a ports <<< "$ports_str"
+
+  local idx=0 port server_args listen_f
+  for port in "${ports[@]}"; do
+    if [[ "$IP_MODE" == "both" ]]; then
+      local p4=$((41000 + idx))
+      local p6=$((42000 + idx))
+      local s4 s6
+      s4="$(_build_brook_relay_server_args "$KHAREJ_IPV4" "$TUNNEL_PORT_V4")"
+      s6="$(_build_brook_relay_server_args "$KHAREJ_IPV6" "$TUNNEL_PORT_V6")"
+
+      cat > "${systemd_dir}/tm-brook-relay@v4-${port}.service" <<EOF
+[Unit]
+Description=Tunnel Manager Brook Relay v4 (Port ${port} -> 127.0.0.1:${port})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_DIR}/brook relayoverbrook -f 127.0.0.1:${p4} -t 127.0.0.1:${port} ${s4} -p ${esc_secret}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      chmod 644 "${systemd_dir}/tm-brook-relay@v4-${port}.service"
+
+      cat > "${systemd_dir}/tm-brook-relay@v6-${port}.service" <<EOF
+[Unit]
+Description=Tunnel Manager Brook Relay v6 (Port ${port} -> 127.0.0.1:${port})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_DIR}/brook relayoverbrook -f 127.0.0.1:${p6} -t 127.0.0.1:${port} ${s6} -p ${esc_secret}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      chmod 644 "${systemd_dir}/tm-brook-relay@v6-${port}.service"
+    elif [[ "$IP_MODE" == "v4" ]]; then
+      server_args="$(_build_brook_relay_server_args "$KHAREJ_IPV4" "$TUNNEL_PORT_V4")"
+      listen_f="0.0.0.0:${port}"
+      cat > "${systemd_dir}/tm-brook-relay@v4-${port}.service" <<EOF
+[Unit]
+Description=Tunnel Manager Brook Relay v4 (Port ${port})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_DIR}/brook relayoverbrook -f ${listen_f} -t 127.0.0.1:${port} ${server_args} -p ${esc_secret}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      chmod 644 "${systemd_dir}/tm-brook-relay@v4-${port}.service"
+    else
+      server_args="$(_build_brook_relay_server_args "$KHAREJ_IPV6" "$TUNNEL_PORT_V6")"
+      listen_f="[::]:${port}"
+      cat > "${systemd_dir}/tm-brook-relay@v6-${port}.service" <<EOF
+[Unit]
+Description=Tunnel Manager Brook Relay v6 (Port ${port})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_DIR}/brook relayoverbrook -f ${listen_f} -t 127.0.0.1:${port} ${server_args} -p ${esc_secret}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      chmod 644 "${systemd_dir}/tm-brook-relay@v6-${port}.service"
+    fi
+    idx=$((idx + 1))
+  done
+}
+
+render_ligolo_units() {
+  local systemd_dir="${1:-$SYSTEMD_DIR}"
+  local lib_dir="${2:-$LIB_DIR}"
+  mkdir -p "$systemd_dir" "$lib_dir"
+
+  if [[ -x "${BIN_DIR}/ligolo-proxy" || -x "${BIN_DIR}/ligolo-agent" ]]; then
+    probe_ligolo_flags "${BIN_DIR}/ligolo-proxy" "${BIN_DIR}/ligolo-agent"
+  fi
+
+  local stacks=()
+  case "$IP_MODE" in
+    v4) stacks=("v4") ;;
+    v6) stacks=("v6") ;;
+    both) stacks=("v4" "v6") ;;
+  esac
+
+  local cert_file="${CERT_DIR}/ligolo.crt"
+  local key_file="${CERT_DIR}/ligolo.key"
+  local req_cert_arg=""
+  if [[ "$CERT_MODE" == "custom" && -n "$CUSTOM_CERT_PATH" && -n "$CUSTOM_KEY_PATH" ]]; then
+    cert_file="$CUSTOM_CERT_PATH"
+    key_file="$CUSTOM_KEY_PATH"
+    req_cert_arg="--require-cert"
+  elif [[ "$ROLE" == "iran" && "$DIRECTION" == "reverse" ]]; then
+    req_cert_arg="--require-cert"
+  fi
+  local esc_cert esc_key
+  esc_cert="$(systemd_escape "$cert_file")"
+  esc_key="$(systemd_escape "$key_file")"
+
+  local st tport iran_ip kharej_ip iface route_tbl laddr connect_arg trust_arg header_arg
+  for st in "${stacks[@]}"; do
+    if [[ "$st" == "v4" ]]; then
+      tport="$TUNNEL_PORT_V4"
+      iran_ip="$IRAN_IPV4"
+      kharej_ip="$KHAREJ_IPV4"
+      if [[ "$IP_MODE" == "both" ]]; then
+        iface="ligolo4"
+        route_tbl="104"
+      else
+        iface="ligolo"
+        route_tbl="main"
+      fi
+    else
+      tport="$TUNNEL_PORT_V6"
+      iran_ip="$IRAN_IPV6"
+      kharej_ip="$KHAREJ_IPV6"
+      if [[ "$IP_MODE" == "both" ]]; then
+        iface="ligolo6"
+        route_tbl="106"
+      else
+        iface="ligolo"
+        route_tbl="main"
+      fi
+    fi
+
+    if [[ "$ROLE" == "iran" ]]; then
+      local extra_direct=""
+      if [[ "$DIRECTION" == "reverse" ]]; then
+        if [[ "$st" == "v4" ]]; then
+          laddr="0.0.0.0:${tport}"
+        else
+          # Bind [::] (dual-stack ports differ in both mode) to work behind 1:1 IPv6 NAT
+          laddr="[::]:${tport}"
+        fi
+      else
+        if [[ "$st" == "v4" ]]; then
+          laddr="127.0.0.1:11601"
+        else
+          laddr="127.0.0.1:11602"
+        fi
+        extra_direct="--connect-target $(format_host_port "$kharej_ip" "$tport")"
+      fi
+
+      cat > "${systemd_dir}/tm-ligolo-proxy@${st}.service" <<EOF
+[Unit]
+Description=Tunnel Manager Ligolo Proxy (${PROTOCOL}/${DIRECTION} - ${st})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 ${lib_dir}/ligolo-ctl.py --proxy-bin ${BIN_DIR}/ligolo-proxy --laddr ${laddr} --cert ${esc_cert} --key ${esc_key} ${req_cert_arg} --iface ${iface} --route-table ${route_tbl} --mode ${DIRECTION} --start-cmd ${LIGOLO_START_CMD} --status-file ${RUN_DIR}/ligolo-${st}.status ${extra_direct}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      chmod 644 "${systemd_dir}/tm-ligolo-proxy@${st}.service"
+    else
+      # Kharej role: ligolo-agent
+      if [[ "$DIRECTION" == "reverse" ]]; then
+        local target_ep
+        target_ep="$(format_host_port "$iran_ip" "$tport")"
+        if [[ "$PROTOCOL" == "ligolo-wss" ]]; then
+          connect_arg="wss://${target_ep}"
+        else
+          connect_arg="${target_ep}"
+        fi
+        if [[ -n "$LIGOLO_FINGERPRINT" ]]; then
+          trust_arg="-accept-fingerprint ${LIGOLO_FINGERPRINT}"
+        else
+          trust_arg="${LIGOLO_IGNORE_FLAG}"
+        fi
+        header_arg=""
+        if [[ "$PROTOCOL" == "ligolo-wss" && -n "$WS_HEADER" ]]; then
+          header_arg="-header $(systemd_escape "$WS_HEADER")"
+        fi
+        cat > "${systemd_dir}/tm-ligolo-agent@${st}.service" <<EOF
+[Unit]
+Description=Tunnel Manager Ligolo Agent Reverse (${PROTOCOL} - ${st})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_DIR}/ligolo-agent -connect ${connect_arg} ${trust_arg} ${header_arg}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "${systemd_dir}/tm-ligolo-agent@${st}.service"
+      else
+        # Direct bind mode
+        local bind_addr cert_args=""
+        if [[ "$st" == "v4" ]]; then
+          bind_addr="0.0.0.0:${tport}"
+        else
+          bind_addr="[::]:${tport}"
+        fi
+        if [[ "$LIGOLO_BIND_SUPPORTS_CERT" == "1" && -s "$cert_file" && -s "$key_file" ]]; then
+          cert_args="-certfile ${esc_cert} -keyfile ${esc_key}"
+        fi
+        cat > "${systemd_dir}/tm-ligolo-agent@${st}.service" <<EOF
+[Unit]
+Description=Tunnel Manager Ligolo Agent Direct Bind (${st})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_DIR}/ligolo-agent -bind ${bind_addr} ${cert_args}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 644 "${systemd_dir}/tm-ligolo-agent@${st}.service"
+      fi
+    fi
+  done
+}
+
+render_socat_units() {
+  local systemd_dir="${1:-$SYSTEMD_DIR}"
+  local lib_dir="${2:-$LIB_DIR}"
+  local run_dir="${3:-$RUN_DIR}"
+  mkdir -p "$systemd_dir" "$lib_dir"
+
+  cat > "${lib_dir}/socat-v6-wrap.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+PORT="\${1:?port required}"
+MODE="\${2:?mode required}"
+PRIMARY_TARGET="\${3:?primary target required}"
+FALLBACK_TARGET="\${4:-}"
+RUN_DIR="${run_dir}"
+
+PIDS=()
+cleanup() {
+  for p in "\${PIDS[@]}"; do
+    kill "\$p" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+}
+trap cleanup TERM INT EXIT
+
+ov=""
+if [[ -r "\${RUN_DIR}/override.state" ]]; then
+  ov="\$(cat "\${RUN_DIR}/override.state" 2>/dev/null || true)"
+fi
+
+TARGET="\$PRIMARY_TARGET"
+EXTRA_SOCKOPTS=""
+
+if [[ "\$MODE" == "brook-both" ]]; then
+  if [[ "\$ov" == "v4" && -n "\$FALLBACK_TARGET" ]]; then
+    TARGET="\$FALLBACK_TARGET"
+  fi
+elif [[ "\$MODE" == "ligolo-both" ]]; then
+  so_mark_opt="\$(python3 -c 'import socket; print(f"{socket.SOL_SOCKET}:{socket.SO_MARK}")')"
+  if [[ "\$ov" == "v4" ]]; then
+    EXTRA_SOCKOPTS="setsockopt-int=\${so_mark_opt}:104"
+  else
+    EXTRA_SOCKOPTS="setsockopt-int=\${so_mark_opt}:106"
+  fi
+fi
+
+TCP_TARGET="TCP4:\${TARGET}"
+UDP_TARGET="UDP4:\${TARGET}"
+if [[ -n "\$EXTRA_SOCKOPTS" ]]; then
+  TCP_TARGET="\${TCP_TARGET},\${EXTRA_SOCKOPTS}"
+  UDP_TARGET="\${UDP_TARGET},\${EXTRA_SOCKOPTS}"
+fi
+
+socat "TCP6-LISTEN:\${PORT},ipv6only=1,reuseaddr,fork" "\$TCP_TARGET" &
+PIDS+=(\$!)
+socat -T 30 "UDP6-LISTEN:\${PORT},ipv6only=1,reuseaddr,fork" "\$UDP_TARGET" &
+PIDS+=(\$!)
+wait -n
+EOF
+  chmod 755 "${lib_dir}/socat-v6-wrap.sh"
+
+  [[ "$ROLE" == "iran" ]] || return 0
+  if [[ "$CORE" == "brook" && "$IP_MODE" != "both" ]]; then
+    return 0
+  fi
+
+  local ports_str
+  ports_str="$(parse_ports "$FWD_PORTS")"
+  local -a ports
+  read -r -a ports <<< "$ports_str"
+
+  local idx=0 port mode primary_t fallback_t after_dep
+  for port in "${ports[@]}"; do
+    if [[ "$CORE" == "brook" ]]; then
+      mode="brook-both"
+      primary_t="127.0.0.1:$((42000 + idx))"
+      fallback_t="127.0.0.1:$((41000 + idx))"
+      after_dep="network-online.target tm-brook-relay@v6-${port}.service"
+    elif [[ "$IP_MODE" == "both" ]]; then
+      mode="ligolo-both"
+      primary_t="240.0.0.1:${port}"
+      fallback_t="240.0.0.1:${port}"
+      after_dep="network-online.target tm-ligolo-proxy@v6.service"
+    else
+      mode="ligolo-single"
+      primary_t="240.0.0.1:${port}"
+      fallback_t=""
+      after_dep="network-online.target tm-ligolo-proxy@${IP_MODE}.service"
+    fi
+
+    cat > "${systemd_dir}/tm-socat-v6@${port}.service" <<EOF
+[Unit]
+Description=Tunnel Manager IPv6 Ingress Forwarder (Port ${port})
+After=${after_dep}
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${lib_dir}/socat-v6-wrap.sh ${port} ${mode} ${primary_t} ${fallback_t}
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
@@ -303,1801 +1265,1182 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload
-  systemctl enable "${name}.service" >/dev/null 2>&1 || true
-  if systemctl is-active --quiet "${name}.service"; then
-    systemctl restart "${name}.service"
-  else
-    systemctl start "${name}.service"
-  fi
-  CURRENT_UNITS+=("${name}.service")
-  ok "Service ${name}.service is active."
+    chmod 644 "${systemd_dir}/tm-socat-v6@${port}.service"
+    idx=$((idx + 1))
+  done
 }
 
-make_unit(){
-  local name="$1"; shift
-  make_unit_with_workdir "$BASE" "$name" "$@"
-}
-
-cleanup_profile_units(){
-  local profile="$1" role="$2"
-  local ufile="${PROFILES_DIR}/${profile}.${role}.units" u
-  if [[ -f "$ufile" ]]; then
-    while IFS= read -r u; do
-      [[ -n "$u" ]] || continue
-      systemctl disable --now "$u" >/dev/null 2>&1 || true
-      rm -f "/etc/systemd/system/${u}"
-    done < "$ufile"
-    rm -f "$ufile"
-    systemctl daemon-reload
-  fi
-}
-
-save_state(){
-  local profile="$1" role="$2" engine="$3" tun="$4" ports="$5" token="$6" host="${7:-}" transport="${8:-}" mode="${9:-}"
-  mkdir -p "$PROFILES_DIR" "$BASE/$profile"
-  cat > "${PROFILES_DIR}/${profile}.${role}.state" <<EOF
-PROFILE='${profile}'
-ROLE='${role}'
-ENGINE='${engine}'
-TUN_PORT='${tun}'
-PORTS='${ports}'
-TOKEN='${token}'
-REMOTE_HOST='${host}'
-TRANSPORT='${transport}'
-MODE='${mode}'
-EOF
-  chmod 600 "${PROFILES_DIR}/${profile}.${role}.state"
-  printf '%s\n' "${CURRENT_UNITS[@]}" > "${PROFILES_DIR}/${profile}.${role}.units"
-  chmod 600 "${PROFILES_DIR}/${profile}.${role}.units"
-}
-
-# ---------------------------------------------------------------------------
-# Engine metadata & selection
-# ---------------------------------------------------------------------------
-engine_modes(){
-  case "$1" in
-    backhaul|rathole|rawtcp) echo direct ;;
-    chisel|wstunnel|gost|frp|ligolo|waterwall) echo both ;;
-    brook) echo reverse ;;
-  esac
-}
-
-dialer_role_for(){
-  local engine="$1" mode="$2"
-  case "$engine" in
-    backhaul|rathole|rawtcp) echo abroad ;;
-    brook) echo iran ;;
-    chisel|wstunnel|gost|frp|ligolo|waterwall)
-      if [[ "$mode" == 1 ]]; then echo abroad; else echo iran; fi
-      ;;
-  esac
-}
-
-select_engine(){
-  echo
-  echo -e "${BLD}Select Tunnel Engine:${RST}"
-  echo '   1) GOST v3    (MTCP+YAMUX / SMUX / TCP / WS / WSS / MWSS / TLS / QUIC / KCP) - Direct or Reverse'
-  echo '   2) Brook      (WS / Native / WSS / QUIC + Brook encryption)                   - Reverse only'
-  echo '   3) Wstunnel   (WSS encrypted / WS plain WebSocket)                            - Direct or Reverse'
-  echo '   4) Ligolo-ng  (L3 TUN pivot 240.0.0.1 + socat / Agent listener_add)           - Direct or Reverse'
-  echo '   5) Backhaul   (TCP / TCPMux / WS / WSS / WSMux / WSSMux)                      - Direct only'
-  echo '   6) FRP        (TCP / KCP / QUIC / WebSocket; Reverse via STCP)                - Direct or Reverse'
-  echo '   7) Rathole    (TCP / WebSocket / Noise X25519)                                - Direct only'
-  echo '   8) Chisel     (HTTP / HTTPS SSH-over-WS tunnel)                               - Direct or Reverse'
-  echo '   9) WaterWall  (C-core TCP / Mux + Header multi-port)                          - Direct or Reverse'
-  echo '  10) Raw TCP    (socat direct baseline - compare against WS / Mux)              - Direct only'
-  read -r -p 'Engine number: ' e
-  case "$e" in
-    1) ENGINE=gost ;;
-    2) ENGINE=brook ;;
-    3) ENGINE=wstunnel ;;
-    4) ENGINE=ligolo ;;
-    5) ENGINE=backhaul ;;
-    6) ENGINE=frp ;;
-    7) ENGINE=rathole ;;
-    8) ENGINE=chisel ;;
-    9) ENGINE=waterwall ;;
-    10) ENGINE=rawtcp ;;
-    *) err 'Invalid choice.'; return 1 ;;
-  esac
-}
-
-# ---------------------------------------------------------------------------
-# Engine installers
-# ---------------------------------------------------------------------------
-ww_asset_pattern(){
-  local a="$1"
-  if [[ "$a" == amd64 ]]; then
-    if grep -qwm1 avx512f /proc/cpuinfo 2>/dev/null; then
-      echo 'Waterwall-linux-clang-avx512f-x64\.zip'
-    elif grep -qwm1 avx2 /proc/cpuinfo 2>/dev/null; then
-      echo 'Waterwall-linux-(clang|gcc)-x64\.zip'
-    else
-      echo 'Waterwall-linux-gcc-x64(-old-cpu)?\.zip'
-    fi
-  else
-    echo 'Waterwall-linux-gcc-arm64(-old-cpu)?\.zip'
-  fi
-}
-
-install_engine(){
-  local e="$1" a
-  a="$(arch_tag)"
-  case "$e" in
-    rawtcp) ensure_pkg socat ;;
-    backhaul) gh_release_install Musixal/Backhaul "linux_${a}\.(tar\.gz|tgz)$" backhaul "$BIN/backhaul" ;;
-    frp)
-      gh_release_install fatedier/frp "linux_${a}\.(tar\.gz|tgz)$" frps "$BIN/frps" || return 1
-      if [[ ! -x "$BIN/frpc" ]]; then
-        local owner_marker="$BASE/.owns-frpc"
-        if [[ -e "$BIN/frpc" && ! -e "$owner_marker" ]]; then
-          err "$BIN/frpc exists and is not managed by ${APP}; refusing to overwrite."
-          return 1
-        fi
-        local tmp url found
-        tmp="$(mktemp -d)"
-        url="$(curl -fsSL --retry 3 https://api.github.com/repos/fatedier/frp/releases/latest | jq -r --arg re "linux_${a}\.(tar\.gz|tgz)$" '.assets[]? | select(.name | test($re;"i")) | .browser_download_url' | head -n1 || true)"
-        if [[ -z "$url" || "$url" == null ]]; then rm -rf "$tmp"; err 'Could not find frp release archive.'; return 1; fi
-        curl -fL --retry 3 "$url" -o "$tmp/frp.tgz" || { rm -rf "$tmp"; return 1; }
-        tar -xzf "$tmp/frp.tgz" -C "$tmp" || { rm -rf "$tmp"; return 1; }
-        found="$(find "$tmp" -type f -name frpc | head -n1 || true)"
-        [[ -n "$found" ]] || { rm -rf "$tmp"; err 'frpc binary not found inside archive.'; return 1; }
-        install -m 0755 "$found" "$BIN/frpc"
-        touch "$owner_marker"
-        rm -rf "$tmp"
-        ok "Installed: $BIN/frpc"
-      fi
-      ;;
-    rathole)
-      local rr
-      [[ "$a" == amd64 ]] && rr='x86_64-unknown-linux-(gnu|musl).*zip$' || rr='aarch64-unknown-linux-(gnu|musl).*zip$'
-      gh_release_install rathole-org/rathole "$rr" rathole "$BIN/rathole"
-      ;;
-    chisel)
-      gh_release_install jpillora/chisel "linux_${a}\.(gz|tar\.gz)$" chisel "$BIN/chisel"
-      ;;
-    wstunnel)
-      local arch_rust
-      [[ "$a" == amd64 ]] && arch_rust='x86_64' || arch_rust='aarch64'
-      gh_release_install erebe/wstunnel "(linux_${a}|${arch_rust}-unknown-linux-musl).*\.(tar\.gz|tgz)$" wstunnel "$BIN/wstunnel"
-      ;;
-    gost)
-      gh_release_install go-gost/gost "linux_${a}\.(tar\.gz|tgz)$" gost "$BIN/gost"
-      ;;
-    brook)
-      gh_release_install txthinking/brook "^brook_linux_${a}$" brook "$BIN/brook"
-      ;;
-    waterwall)
-      local wp
-      wp="$(ww_asset_pattern "$a")"
-      gh_release_install radkesvat/WaterWall "$wp" Waterwall "$BIN/Waterwall" || \
-        gh_release_install radkesvat/WaterWall "Waterwall-linux-.*(x64|amd64|arm64).*\.zip$" Waterwall "$BIN/Waterwall"
-      ;;
-    ligolo)
-      gh_release_install nicocha30/ligolo-ng "agent.*linux.*${a}\.(tar\.gz|tgz|zip)$" agent "$BIN/ligolo-agent" || return 1
-      gh_release_install nicocha30/ligolo-ng "proxy.*linux.*${a}\.(tar\.gz|tgz|zip)$" proxy "$BIN/ligolo-proxy" || return 1
-      ;;
-  esac
-}
-
-# ---------------------------------------------------------------------------
-# Shared prompt helper
-# ---------------------------------------------------------------------------
-ask_flexible(){
-  local engine="$1" role="$2" mode="$3" need_token="${4:-1}" dialer
-  dialer="$(dialer_role_for "$engine" "$mode")"
-  if [[ "$role" == "$dialer" ]]; then
-    read -r -p 'Remote host (IPv4 / IPv6 / DNS) of the other side: ' REMOTE_HOST
-    validate_remote_host "$REMOTE_HOST" || return 1
-    read -r -p 'Tunnel control port (must match the other side): ' TUN_PORT
-    valid_port "$TUN_PORT" || { err 'Invalid control port.'; return 1; }
-    TUN_PORT="$((10#$TUN_PORT))"
-    read -r -p 'Forwarded ports, comma-separated (must match the other side): ' raw
-    parse_ports "$raw" || return 1
-    if ((need_token)); then
-      read -r -p 'Shared token (from the other side): ' TOKEN
-      validate_token "$TOKEN" || return 1
-    else
-      TOKEN=""
-    fi
-  else
-    REMOTE_HOST=""
-    read -r -p 'Tunnel control port (e.g. 7000): ' TUN_PORT
-    valid_port "$TUN_PORT" || { err 'Invalid control port.'; return 1; }
-    TUN_PORT="$((10#$TUN_PORT))"
-    read -r -p 'Public ports to forward on Iran, comma-separated (e.g. 80,443,2053): ' raw
-    parse_ports "$raw" || return 1
-    if ((need_token)); then
-      TOKEN="$(random_token)"
-      echo
-      warn 'Shared token generated (copy for the other side):'
-      echo "$TOKEN"
-    else
-      TOKEN=""
-    fi
-  fi
-}
-
-# ---------------------------------------------------------------------------
-# Engine setup functions
-# ---------------------------------------------------------------------------
-emit_gost_mux_metadata(){
-  local indent="$1" mux_type="$2"
-  cat <<EOF
-${indent}metadata:
-${indent}  mux.type: ${mux_type}
-${indent}  mux.version: 2
-${indent}  mux.keepaliveInterval: 10s
-${indent}  mux.keepaliveTimeout: 30s
-${indent}  mux.maxFrameSize: 32768
-${indent}  mux.maxReceiveBuffer: 4194304
-${indent}  mux.maxStreamBuffer: 65536
-EOF
-}
-
-setup_gost(){
-  local profile="$1" role="$2" host="${3:-}" tun="$4" ports="$5" token="$6" transport="$7" mode="$8"
-  install_engine gost || return 1
-  local dir="$BASE/$profile" config="$BASE/$profile/${role}.yaml" name="${UNIT_PREFIX}${profile}-${role}"
-  local bh dialer
-  mkdir -p "$dir"
-  bh="$(bind_host)"
-  dialer="$(dialer_role_for gost "$mode")"
-
-  local gtype="$transport" mux_type="" need_tls=0
-  case "$transport" in
-    mtcp-yamux) gtype="mtcp"; mux_type="yamux" ;;
-    mtcp-smux)  gtype="mtcp"; mux_type="smux" ;;
-    mwss)       gtype="mwss"; mux_type="yamux"; need_tls=1 ;;
-    mtls)       gtype="mtls"; mux_type="yamux"; need_tls=1 ;;
-    wss|tls|quic) need_tls=1 ;;
-  esac
-
-  if [[ "$role" != "$dialer" ]]; then
-    local proto_check="tcp"
-    [[ "$gtype" == quic || "$gtype" == kcp ]] && proto_check="udp"
-    check_port_conflicts "$proto_check" "$tun" || return 1
-    cat > "$config" <<EOF
-services:
-  - name: itun-relay
-    addr: "${bh}:${tun}"
-    handler:
-      type: relay
-      auth:
-        username: "itun"
-        password: "${token}"
-      metadata:
-        bind: true
-    listener:
-      type: ${gtype}
-EOF
-    if ((need_tls)); then
-      generate_self_cert "${dir}/server.crt" "${dir}/server.key" "Tunnel-GOST"
-      cat >> "$config" <<EOF
-      tls:
-        certFile: "${dir}/server.crt"
-        keyFile: "${dir}/server.key"
-EOF
-    fi
-    if [[ -n "$mux_type" ]]; then
-      emit_gost_mux_metadata "      " "$mux_type" >> "$config"
-    fi
-  else
-    if [[ "$role" == iran ]]; then
-      IFS=',' read -r -a _chk <<< "$ports"
-      check_port_conflicts tcp "${_chk[@]}" || return 1
-    fi
-    local h; h="$(normalize_host "$host")"
-    cat > "$config" <<EOF
-services:
-EOF
-    local p
-    IFS=',' read -r -a arr <<< "$ports"
-    if [[ "$mode" == 1 ]]; then
-      for p in "${arr[@]}"; do
-        cat >> "$config" <<EOF
-  - name: remote_tcp_${p}
-    addr: ":${p}"
-    handler:
-      type: rtcp
-    listener:
-      type: rtcp
-      chain: relay_chain
-    forwarder:
-      nodes:
-        - name: local_target_${p}
-          addr: "127.0.0.1:${p}"
-EOF
-      done
-    else
-      for p in "${arr[@]}"; do
-        cat >> "$config" <<EOF
-  - name: public_tcp_${p}
-    addr: "${bh}:${p}"
-    handler:
-      type: tcp
-      chain: relay_chain
-    listener:
-      type: tcp
-    forwarder:
-      nodes:
-        - name: remote_target_${p}
-          addr: "127.0.0.1:${p}"
-EOF
-      done
-    fi
-    cat >> "$config" <<EOF
-chains:
-  - name: relay_chain
-    hops:
-      - name: relay_hop
-        nodes:
-          - name: remote_relay
-            addr: "${h}:${tun}"
-            connector:
-              type: relay
-              auth:
-                username: "itun"
-                password: "${token}"
-            dialer:
-              type: ${gtype}
-EOF
-    if ((need_tls)); then
-      cat >> "$config" <<EOF
-              tls:
-                secure: false
-EOF
-    fi
-    if [[ -n "$mux_type" ]]; then
-      emit_gost_mux_metadata "              " "$mux_type" >> "$config"
-    fi
-  fi
-  chmod 600 "$config"
-  cleanup_profile_units "$profile" "$role"
-  make_unit "$name" "$BIN/gost" -C "$config"
-  save_state "$profile" "$role" gost "$tun" "$ports" "$token" "$host" "$transport" "$mode"
-}
-
-setup_brook(){
-  local profile="$1" role="$2" host="${3:-}" tun="$4" ports="$5" token="$6" transport="$7"
-  install_engine brook || return 1
-  local dir="$BASE/$profile" bh name p
-  mkdir -p "$dir"
-  bh="$(bind_host)"
-  cleanup_profile_units "$profile" "$role"
-
-  local proto="${transport%%:*}"
-  local raw_flag="${transport#*:}"
-  [[ "$raw_flag" == "$proto" ]] && raw_flag="enc"
-
-  local sni=""
-  if [[ "$proto" == wss || "$proto" == quic ]]; then
-    read -r -p 'Domain/SNI for Brook TLS cert [tunnel.local]: ' sni
-    sni="${sni:-tunnel.local}"
-  fi
-
-  local srv_extra=()
-  if [[ "$raw_flag" == raw && "$proto" != server ]]; then
-    srv_extra=(--withoutBrookProtocol)
-  fi
-
-  if [[ "$role" == abroad ]]; then
-    local pcheck="tcp"; [[ "$proto" == quic ]] && pcheck="udp"
-    check_port_conflicts "$pcheck" "$tun" || return 1
-    name="${UNIT_PREFIX}${profile}-abroad"
-    case "$proto" in
-      ws)
-        make_unit "$name" "$BIN/brook" wsserver -l "${bh}:${tun}" -p "$token" "${srv_extra[@]}"
-        ;;
-      server)
-        make_unit "$name" "$BIN/brook" server -l "${bh}:${tun}" -p "$token"
-        ;;
-      wss)
-        generate_self_cert "${dir}/cert.pem" "${dir}/key.pem" "$sni"
-        make_unit "$name" "$BIN/brook" wssserver --domainaddress "${sni}:${tun}" -p "$token" --cert "${dir}/cert.pem" --certkey "${dir}/key.pem" "${srv_extra[@]}"
-        ;;
-      quic)
-        generate_self_cert "${dir}/cert.pem" "${dir}/key.pem" "$sni"
-        make_unit "$name" "$BIN/brook" quicserver --domainaddress "${sni}:${tun}" -p "$token" --cert "${dir}/cert.pem" --certkey "${dir}/key.pem" "${srv_extra[@]}"
-        ;;
-    esac
-  else
-    IFS=',' read -r -a _chk <<< "$ports"
-    check_port_conflicts tcp "${_chk[@]}" || return 1
-    local h srv_arg extra_args=()
-    h="$(normalize_host "$host")"
-    case "$proto" in
-      ws)
-        srv_arg="ws://${h}:${tun}"
-        ;;
-      server)
-        srv_arg="${h}:${tun}"
-        ;;
-      wss)
-        srv_arg="wss://${sni}:${tun}"
-        extra_args=(--address "${h}:${tun}" --insecure --tlsfingerprint chrome)
-        ;;
-      quic)
-        srv_arg="quic://${sni}:${tun}"
-        extra_args=(--address "${h}:${tun}" --insecure)
-        ;;
-    esac
-    extra_args+=("${srv_extra[@]}")
-
-    IFS=',' read -r -a arr <<< "$ports"
-    for p in "${arr[@]}"; do
-      name="${UNIT_PREFIX}${profile}-iran-${p}"
-      make_unit "$name" "$BIN/brook" relayoverbrook --from "${bh}:${p}" --to "127.0.0.1:${p}" --server "$srv_arg" --password "$token" "${extra_args[@]}"
-    done
-    warn 'Brook starts one relay process per port (supports TCP + UDP on each port).'
-  fi
-  save_state "$profile" "$role" brook "$tun" "$ports" "$token" "$host" "$transport" 2
-}
-
-setup_wstunnel(){
-  local profile="$1" role="$2" host="${3:-}" tun="$4" ports="$5" token="$6" transport="$7" mode="$8"
-  install_engine wstunnel || return 1
-  local dir="$BASE/$profile" name="${UNIT_PREFIX}${profile}-${role}" bh dialer
-  mkdir -p "$dir"
-  bh="$(bind_host)"
-  dialer="$(dialer_role_for wstunnel "$mode")"
-  cleanup_profile_units "$profile" "$role"
-
-  if [[ "$role" != "$dialer" ]]; then
-    check_port_conflicts tcp "$tun" || return 1
-    make_unit "$name" "$BIN/wstunnel" server --restrict-http-upgrade-path-prefix "$token" "${transport}://${bh}:${tun}"
-  else
-    if [[ "$role" == iran ]]; then
-      IFS=',' read -r -a _chk <<< "$ports"
-      check_port_conflicts tcp "${_chk[@]}" || return 1
-    fi
-    local h; h="$(normalize_host "$host")"
-    local args=(client --http-upgrade-path-prefix "$token")
-    local p; IFS=',' read -r -a arr <<< "$ports"
-    if [[ "$mode" == 1 ]]; then
-      for p in "${arr[@]}"; do args+=(-R "tcp://${bh}:${p}:127.0.0.1:${p}"); done
-    else
-      for p in "${arr[@]}"; do args+=(-L "tcp://${bh}:${p}:127.0.0.1:${p}"); done
-    fi
-    args+=("${transport}://${h}:${tun}")
-    make_unit "$name" "$BIN/wstunnel" "${args[@]}"
-  fi
-  save_state "$profile" "$role" wstunnel "$tun" "$ports" "$token" "$host" "$transport" "$mode"
-}
-
-setup_chisel(){
-  local profile="$1" role="$2" host="${3:-}" tun="$4" ports="$5" token="$6" transport="$7" mode="$8"
-  install_engine chisel || return 1
-  local dir="$BASE/$profile" name="${UNIT_PREFIX}${profile}-${role}" bh_raw bh dialer
-  mkdir -p "$dir"
-  bh_raw="$(bind_host_raw)"
-  bh="$(bind_host)"
-  dialer="$(dialer_role_for chisel "$mode")"
-  cleanup_profile_units "$profile" "$role"
-
-  if [[ "$role" != "$dialer" ]]; then
-    check_port_conflicts tcp "$tun" || return 1
-    local srv_args=(server --host "$bh_raw" --port "$tun" --auth "itun:${token}" --keepalive 20s)
-    [[ "$mode" == 1 ]] && srv_args+=(--reverse)
-    if [[ "$transport" == https ]]; then
-      generate_self_cert "${dir}/server.crt" "${dir}/server.key" "Tunnel-Chisel"
-      srv_args+=(--tls-cert "${dir}/server.crt" --tls-key "${dir}/server.key")
-    fi
-    make_unit "$name" "$BIN/chisel" "${srv_args[@]}"
-  else
-    if [[ "$role" == iran ]]; then
-      IFS=',' read -r -a _chk <<< "$ports"
-      check_port_conflicts tcp "${_chk[@]}" || return 1
-    fi
-    local h; h="$(normalize_host "$host")"
-    local args=(client --auth "itun:${token}" --keepalive 20s --max-retry-interval 10s)
-    [[ "$transport" == https ]] && args+=(--tls-skip-verify)
-    args+=("${transport}://${h}:${tun}")
-    local p; IFS=',' read -r -a arr <<< "$ports"
-    if [[ "$mode" == 1 ]]; then
-      for p in "${arr[@]}"; do args+=("R:${bh}:${p}:127.0.0.1:${p}"); done
-    else
-      for p in "${arr[@]}"; do args+=("${bh}:${p}:127.0.0.1:${p}"); done
-    fi
-    make_unit "$name" "$BIN/chisel" "${args[@]}"
-  fi
-  save_state "$profile" "$role" chisel "$tun" "$ports" "$token" "$host" "$transport" "$mode"
-}
-
-setup_backhaul(){
-  local profile="$1" role="$2" host="${3:-}" tun="$4" ports="$5" token="$6" transport="$7" accept_udp="$8"
-  install_engine backhaul || return 1
-  local dir="$BASE/$profile" config="$BASE/$profile/${role}.toml" name="${UNIT_PREFIX}${profile}-${role}" bh
-  mkdir -p "$dir"
-  bh="$(bind_host)"
-  cleanup_profile_units "$profile" "$role"
-
-  if [[ "$role" == iran ]]; then
-    IFS=',' read -r -a arr <<< "$ports"
-    check_port_conflicts tcp "$tun" "${arr[@]}" || return 1
-    local p_arr="" p
-    for p in "${arr[@]}"; do
-      [[ -n "$p_arr" ]] && p_arr+=", "
-      p_arr+="\"${p}\""
-    done
-    local tls_block=""
-    if [[ "$transport" == wss || "$transport" == wssmux ]]; then
-      generate_self_cert "${dir}/server.crt" "${dir}/server.key" "Tunnel-Backhaul"
-      tls_block="tls_cert = \"${dir}/server.crt\"
-tls_key = \"${dir}/server.key\"
-"
-    fi
-    cat > "$config" <<EOF
-[server]
-bind_addr = "${bh}:${tun}"
-transport = "${transport}"
-token = "${token}"
-accept_udp = ${accept_udp}
-keepalive_period = 30
-nodelay = true
-heartbeat = 20
-channel_size = 4096
-mux_con = 8
-mux_version = 2
-mux_framesize = 32768
-mux_recievebuffer = 4194304
-mux_streambuffer = 65536
-${tls_block}log_level = "info"
-web_port = 0
-ports = [${p_arr}]
-EOF
-  else
-    local h; h="$(normalize_host "$host")"
-    cat > "$config" <<EOF
-[client]
-remote_addr = "${h}:${tun}"
-transport = "${transport}"
-token = "${token}"
-connection_pool = 8
-aggressive_pool = true
-keepalive_period = 30
-dial_timeout = 10
-nodelay = true
-retry_interval = 1
-mux_version = 2
-mux_framesize = 32768
-mux_recievebuffer = 4194304
-mux_streambuffer = 65536
-log_level = "info"
-web_port = 0
-EOF
-  fi
-  chmod 600 "$config"
-  make_unit "$name" "$BIN/backhaul" -c "$config"
-  save_state "$profile" "$role" backhaul "$tun" "$ports" "$token" "$host" "$transport" 1
-}
-
-write_frps_config(){
-  local cfg="$1" bh_raw="$2" tun="$3" token="$4" transport="$5" set_proxy_bind="$6"
-  cat > "$cfg" <<EOF
-bindAddr = "${bh_raw}"
-bindPort = ${tun}
-auth.method = "token"
-auth.token = "${token}"
-transport.tls.force = true
-EOF
-  ((set_proxy_bind)) && echo "proxyBindAddr = \"${bh_raw}\"" >> "$cfg"
-  [[ "$transport" == kcp ]] && echo "kcpBindPort = ${tun}" >> "$cfg"
-  [[ "$transport" == quic ]] && echo "quicBindPort = ${tun}" >> "$cfg"
-  chmod 600 "$cfg"
-}
-
-setup_frp(){
-  local profile="$1" role="$2" host="${3:-}" tun="$4" ports="$5" token="$6" transport="$7" mode="$8"
-  install_engine frp || return 1
-  local dir="$BASE/$profile" bh_raw p
-  mkdir -p "$dir"
-  bh_raw="$(bind_host_raw)"
-  cleanup_profile_units "$profile" "$role"
-
-  if [[ "$mode" == 1 ]]; then
-    # Direct: Iran = frps, Abroad = frpc
-    local config="$dir/${role}.toml" name="${UNIT_PREFIX}${profile}-${role}"
-    if [[ "$role" == iran ]]; then
-      IFS=',' read -r -a arr <<< "$ports"
-      local pcheck="tcp"; [[ "$transport" == kcp || "$transport" == quic ]] && pcheck="udp"
-      check_port_conflicts "$pcheck" "$tun" || return 1
-      check_port_conflicts tcp "${arr[@]}" || return 1
-      write_frps_config "$config" "$bh_raw" "$tun" "$token" "$transport" 1
-      make_unit "$name" "$BIN/frps" -c "$config"
-    else
-      local h_raw; h_raw="$(normalize_host_raw "$host")"
-      cat > "$config" <<EOF
-serverAddr = "${h_raw}"
-serverPort = ${tun}
-auth.method = "token"
-auth.token = "${token}"
-transport.protocol = "${transport}"
-transport.tls.enable = true
-transport.poolCount = 8
-transport.tcpMux = true
-EOF
-      IFS=',' read -r -a arr <<< "$ports"
-      for p in "${arr[@]}"; do
-        cat >> "$config" <<EOF
-
-[[proxies]]
-name = "tcp_${p}"
-type = "tcp"
-localIP = "127.0.0.1"
-localPort = ${p}
-remotePort = ${p}
-EOF
-      done
-      make_unit "$name" "$BIN/frpc" -c "$config"
-    fi
-    chmod 600 "$config"
-  else
-    # Reverse: Abroad = frps + local frpc (stcp proxy), Iran = frpc (stcp visitor)
-    if [[ "$role" == abroad ]]; then
-      local pcheck="tcp"; [[ "$transport" == kcp || "$transport" == quic ]] && pcheck="udp"
-      check_port_conflicts "$pcheck" "$tun" || return 1
-      local s_cfg="$dir/frps.toml" c_cfg="$dir/frpc.toml"
-      write_frps_config "$s_cfg" "$bh_raw" "$tun" "$token" "$transport" 0
-      cat > "$c_cfg" <<EOF
-serverAddr = "127.0.0.1"
-serverPort = ${tun}
-auth.method = "token"
-auth.token = "${token}"
-transport.protocol = "tcp"
-transport.tls.enable = true
-transport.poolCount = 8
-transport.tcpMux = true
-EOF
-      IFS=',' read -r -a arr <<< "$ports"
-      for p in "${arr[@]}"; do
-        cat >> "$c_cfg" <<EOF
-
-[[proxies]]
-name = "stcp_${p}"
-type = "stcp"
-secretKey = "${token}"
-localIP = "127.0.0.1"
-localPort = ${p}
-EOF
-      done
-      chmod 600 "$s_cfg" "$c_cfg"
-      make_unit "${UNIT_PREFIX}${profile}-frps" "$BIN/frps" -c "$s_cfg"
-      sleep 1
-      make_unit "${UNIT_PREFIX}${profile}-frpc" "$BIN/frpc" -c "$c_cfg"
-    else
-      IFS=',' read -r -a arr <<< "$ports"
-      check_port_conflicts tcp "${arr[@]}" || return 1
-      local h_raw; h_raw="$(normalize_host_raw "$host")"
-      local i_cfg="$dir/iran.toml"
-      cat > "$i_cfg" <<EOF
-serverAddr = "${h_raw}"
-serverPort = ${tun}
-auth.method = "token"
-auth.token = "${token}"
-transport.protocol = "${transport}"
-transport.tls.enable = true
-transport.poolCount = 8
-transport.tcpMux = true
-EOF
-      for p in "${arr[@]}"; do
-        cat >> "$i_cfg" <<EOF
-
-[[visitors]]
-name = "vis_${p}"
-type = "stcp"
-serverName = "stcp_${p}"
-secretKey = "${token}"
-bindAddr = "${bh_raw}"
-bindPort = ${p}
-EOF
-      done
-      chmod 600 "$i_cfg"
-      make_unit "${UNIT_PREFIX}${profile}-iran" "$BIN/frpc" -c "$i_cfg"
-    fi
-  fi
-  save_state "$profile" "$role" frp "$tun" "$ports" "$token" "$host" "$transport" "$mode"
-}
-
-setup_rathole(){
-  local profile="$1" role="$2" host="${3:-}" tun="$4" ports="$5" token="$6" transport="$7"
-  install_engine rathole || return 1
-  local dir="$BASE/$profile" config="$BASE/$profile/${role}.toml" name="${UNIT_PREFIX}${profile}-${role}" bh p
-  mkdir -p "$dir"
-  bh="$(bind_host)"
-  cleanup_profile_units "$profile" "$role"
-
-  local noise_pub="" noise_priv=""
-  if [[ "$transport" == noise ]]; then
-    if [[ "$role" == iran ]]; then
-      local kp
-      kp="$("$BIN/rathole" --genkey)"
-      noise_priv="$(printf '%s\n' "$kp" | awk -F': ' '/Private Key:/ {print $2}')"
-      noise_pub="$(printf '%s\n' "$kp" | awk -F': ' '/Public Key:/ {print $2}')"
-      [[ -n "$noise_priv" && -n "$noise_pub" ]] || { err 'Failed to generate Rathole Noise keypair.'; return 1; }
-      echo
-      warn 'Rathole Noise Public Key (copy this for the abroad side):'
-      echo "$noise_pub"
-    else
-      read -r -p 'Rathole Noise Public Key (generated on Iran): ' noise_pub
-      [[ -n "$noise_pub" ]] || { err 'Public key cannot be empty.'; return 1; }
-    fi
-  fi
-
-  if [[ "$role" == iran ]]; then
-    IFS=',' read -r -a arr <<< "$ports"
-    check_port_conflicts tcp "$tun" "${arr[@]}" || return 1
-    cat > "$config" <<EOF
-[server]
-bind_addr = "${bh}:${tun}"
-
-[server.transport]
-type = "${transport}"
-EOF
-    if [[ "$transport" == noise ]]; then
-      cat >> "$config" <<EOF
-
-[server.transport.noise]
-local_private_key = "${noise_priv}"
-EOF
-    fi
-    for p in "${arr[@]}"; do
-      cat >> "$config" <<EOF
-
-[server.services.tcp_${p}]
-bind_addr = "${bh}:${p}"
-token = "${token}"
-EOF
-    done
-  else
-    local h; h="$(normalize_host "$host")"
-    cat > "$config" <<EOF
-[client]
-remote_addr = "${h}:${tun}"
-
-[client.transport]
-type = "${transport}"
-EOF
-    if [[ "$transport" == noise ]]; then
-      cat >> "$config" <<EOF
-
-[client.transport.noise]
-remote_public_key = "${noise_pub}"
-EOF
-    fi
-    IFS=',' read -r -a arr <<< "$ports"
-    for p in "${arr[@]}"; do
-      cat >> "$config" <<EOF
-
-[client.services.tcp_${p}]
-local_addr = "127.0.0.1:${p}"
-token = "${token}"
-EOF
-    done
-  fi
-  chmod 600 "$config"
-  make_unit "$name" "$BIN/rathole" -c "$config"
-  save_state "$profile" "$role" rathole "$tun" "$ports" "$token" "$host" "$transport" 1
-}
-
-write_ligolo_proxy_runner(){
-  local run_proxy="$1" bh="$2" tun="$3" cfg="$4"
-  cat > "$run_proxy" <<EOF
+render_fw_flush() {
+  local dest_path="${1:-${LIB_DIR}/fw-flush.sh}"
+  mkdir -p "$(dirname "$dest_path")"
+  cat > "$dest_path" <<'EOF'
 #!/usr/bin/env bash
-set -Eeuo pipefail
-args=(-selfcert -laddr "${bh}:${tun}" -config "${cfg}")
-if "${BIN}/ligolo-proxy" -h 2>&1 | grep -q -- '-daemon'; then
-  args+=(-daemon)
-  exec "${BIN}/ligolo-proxy" "\${args[@]}"
+set -uo pipefail
+
+KEEP_TUNS=0
+if [[ "${1:-}" == "--keep-tuns" ]]; then
+  KEEP_TUNS=1
+fi
+
+unlink_chain() {
+  local tool="$1" table="$2" parent="$3" chain="$4"
+  while "$tool" -t "$table" -D "$parent" -j "$chain" >/dev/null 2>&1; do :; done
+  "$tool" -t "$table" -F "$chain" >/dev/null 2>&1 || true
+  "$tool" -t "$table" -X "$chain" >/dev/null 2>&1 || true
+}
+
+if command -v iptables >/dev/null 2>&1; then
+  unlink_chain iptables filter INPUT TM_INPUT
+  unlink_chain iptables filter FORWARD TM_FORWARD
+  unlink_chain iptables nat PREROUTING TM_PREROUTING
+  unlink_chain iptables nat POSTROUTING TM_POSTROUTING
+  unlink_chain iptables mangle PREROUTING TM_MANGLE
+fi
+
+if command -v ip6tables >/dev/null 2>&1; then
+  unlink_chain ip6tables filter INPUT TM_INPUT
+  unlink_chain ip6tables filter FORWARD TM_FORWARD
+fi
+
+if [[ "$KEEP_TUNS" == "0" ]] && command -v ip >/dev/null 2>&1; then
+  while ip rule del priority 1040 >/dev/null 2>&1; do :; done
+  while ip rule del priority 1060 >/dev/null 2>&1; do :; done
+  ip route flush table 104 >/dev/null 2>&1 || true
+  ip route flush table 106 >/dev/null 2>&1 || true
+  ip route del 240.0.0.1/32 dev ligolo >/dev/null 2>&1 || true
+  for tun in ligolo ligolo4 ligolo6; do
+    ip link delete "$tun" >/dev/null 2>&1 || true
+  done
+fi
+
+exit 0
+EOF
+  chmod 755 "$dest_path"
+}
+
+render_fw_apply() {
+  local dest_path="${1:-${LIB_DIR}/fw-apply.sh}"
+  local flush_path="${2:-${LIB_DIR}/fw-flush.sh}"
+  mkdir -p "$(dirname "$dest_path")"
+
+  local ssh_ports_str
+  ssh_ports_str="$(detect_ssh_ports)"
+  local bare_iran_v6 bare_kharej_v6
+  bare_iran_v6="$(normalize_ipv6 "$IRAN_IPV6")"
+  bare_kharej_v6="$(normalize_ipv6 "$KHAREJ_IPV6")"
+
+  local ports_csv=""
+  if [[ "$ROLE" == "iran" && -n "$FWD_PORTS" ]]; then
+    ports_csv="$(parse_ports "$FWD_PORTS")"
+  fi
+
+  cat > "$dest_path" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+OVERRIDE_STACK="\${1:-}"
+FLUSH_OPT="\${2:-}"
+FLUSH_BIN=$(printf '%q' "$flush_path")
+ROLE=$(printf '%q' "$ROLE")
+CORE=$(printf '%q' "$CORE")
+PROTOCOL=$(printf '%q' "$PROTOCOL")
+DIRECTION=$(printf '%q' "$DIRECTION")
+IP_MODE=$(printf '%q' "$IP_MODE")
+IRAN_IPV4=$(printf '%q' "$IRAN_IPV4")
+IRAN_IPV6=$(printf '%q' "$bare_iran_v6")
+KHAREJ_IPV4=$(printf '%q' "$KHAREJ_IPV4")
+KHAREJ_IPV6=$(printf '%q' "$bare_kharej_v6")
+TUNNEL_PORT_V4=$(printf '%q' "$TUNNEL_PORT_V4")
+TUNNEL_PORT_V6=$(printf '%q' "$TUNNEL_PORT_V6")
+DUAL_STACK_POLICY=$(printf '%q' "$DUAL_STACK_POLICY")
+SSH_PORTS=$(printf '%q' "$ssh_ports_str")
+PORTS_STR=$(printf '%q' "$ports_csv")
+
+# Clean prior TM_* rules; preserve TUN interfaces when --keep-tuns or failover override is active
+if [[ -n "\$OVERRIDE_STACK" || "\$FLUSH_OPT" == "--keep-tuns" ]]; then
+  "\$FLUSH_BIN" --keep-tuns
 else
-  exec bash -c 'sleep infinity | exec "\$0" "\$@"' "${BIN}/ligolo-proxy" "\${args[@]}"
+  "\$FLUSH_BIN"
+fi
+
+ensure_chain() {
+  local tool="\$1" table="\$2" parent="\$3" chain="\$4"
+  "\$tool" -t "\$table" -N "\$chain" 2>/dev/null || "\$tool" -t "\$table" -F "\$chain"
+  if ! "\$tool" -t "\$table" -C "\$parent" -j "\$chain" >/dev/null 2>&1; then
+    "\$tool" -t "\$table" -I "\$parent" 1 -j "\$chain"
+  fi
+}
+
+ensure_chain iptables filter INPUT TM_INPUT
+ensure_chain iptables filter FORWARD TM_FORWARD
+ensure_chain iptables nat PREROUTING TM_PREROUTING
+ensure_chain iptables nat POSTROUTING TM_POSTROUTING
+ensure_chain iptables mangle PREROUTING TM_MANGLE
+
+if [[ "\$IP_MODE" == "v6" || "\$IP_MODE" == "both" ]] && command -v ip6tables >/dev/null 2>&1; then
+  ensure_chain ip6tables filter INPUT TM_INPUT
+  ensure_chain ip6tables filter FORWARD TM_FORWARD
+fi
+
+# Ligolo-ng Peer-IP allowlist (prevents unauthenticated internet hijack of TUN)
+if [[ "\$CORE" == "ligolo" ]]; then
+  if [[ "\$ROLE" == "iran" && "\$DIRECTION" == "reverse" ]]; then
+    if [[ ( "\$IP_MODE" == "v4" || "\$IP_MODE" == "both" ) && -n "\$KHAREJ_IPV4" ]]; then
+      iptables -t filter -A TM_INPUT -s "\$KHAREJ_IPV4" -p tcp --dport "\$TUNNEL_PORT_V4" -j ACCEPT
+      iptables -t filter -A TM_INPUT -p tcp --dport "\$TUNNEL_PORT_V4" -j DROP
+    fi
+    if [[ ( "\$IP_MODE" == "v6" || "\$IP_MODE" == "both" ) && -n "\$KHAREJ_IPV6" ]] && command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -t filter -A TM_INPUT -s "\$KHAREJ_IPV6" -p tcp --dport "\$TUNNEL_PORT_V6" -j ACCEPT
+      ip6tables -t filter -A TM_INPUT -p tcp --dport "\$TUNNEL_PORT_V6" -j DROP
+    fi
+  elif [[ "\$ROLE" == "kharej" && "\$DIRECTION" == "direct" ]]; then
+    if [[ ( "\$IP_MODE" == "v4" || "\$IP_MODE" == "both" ) && -n "\$IRAN_IPV4" ]]; then
+      iptables -t filter -A TM_INPUT -s "\$IRAN_IPV4" -p tcp --dport "\$TUNNEL_PORT_V4" -j ACCEPT
+      iptables -t filter -A TM_INPUT -p tcp --dport "\$TUNNEL_PORT_V4" -j DROP
+    fi
+    if [[ ( "\$IP_MODE" == "v6" || "\$IP_MODE" == "both" ) && -n "\$IRAN_IPV6" ]] && command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -t filter -A TM_INPUT -s "\$IRAN_IPV6" -p tcp --dport "\$TUNNEL_PORT_V6" -j ACCEPT
+      ip6tables -t filter -A TM_INPUT -p tcp --dport "\$TUNNEL_PORT_V6" -j DROP
+    fi
+  fi
+fi
+
+# Iran ingress port forwarding & policy routing
+if [[ "\$ROLE" == "iran" && -n "\$PORTS_STR" ]]; then
+  read -r -a PORTS <<< "\$PORTS_STR"
+
+  # Protect active SSH ports from NAT/mangle hijack
+  for sp in \$SSH_PORTS; do
+    iptables -t nat -A TM_PREROUTING -p tcp --dport "\$sp" -j RETURN
+    iptables -t mangle -A TM_MANGLE -p tcp --dport "\$sp" -j RETURN
+  done
+
+  effective_policy="\$DUAL_STACK_POLICY"
+  if [[ -n "\$OVERRIDE_STACK" ]]; then
+    effective_policy="\$OVERRIDE_STACK"
+  fi
+
+  if [[ "\$CORE" == "brook" && "\$IP_MODE" == "both" ]]; then
+    sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.conf.default.route_localnet=1 >/dev/null 2>&1 || true
+    idx=0
+    for port in "\${PORTS[@]}"; do
+      p4=\$((41000 + idx))
+      p6=\$((42000 + idx))
+      for proto in tcp udp; do
+        if [[ "\$effective_policy" == "roundrobin" ]]; then
+          iptables -t nat -A TM_PREROUTING -m addrtype --dst-type LOCAL -p "\$proto" --dport "\$port" -m statistic --mode nth --every 2 --packet 0 -j DNAT --to-destination "127.0.0.1:\${p4}"
+          iptables -t nat -A TM_PREROUTING -m addrtype --dst-type LOCAL -p "\$proto" --dport "\$port" -j DNAT --to-destination "127.0.0.1:\${p6}"
+        elif [[ "\$effective_policy" == "v6" ]]; then
+          iptables -t nat -A TM_PREROUTING -m addrtype --dst-type LOCAL -p "\$proto" --dport "\$port" -j DNAT --to-destination "127.0.0.1:\${p6}"
+        else
+          iptables -t nat -A TM_PREROUTING -m addrtype --dst-type LOCAL -p "\$proto" --dport "\$port" -j DNAT --to-destination "127.0.0.1:\${p4}"
+        fi
+      done
+      idx=\$((idx + 1))
+    done
+  elif [[ "\$CORE" == "ligolo" ]]; then
+    if [[ "\$IP_MODE" == "both" ]]; then
+      ip tuntap add user root mode tun ligolo4 >/dev/null 2>&1 || true
+      ip tuntap add user root mode tun ligolo6 >/dev/null 2>&1 || true
+      ip link set ligolo4 up >/dev/null 2>&1 || true
+      ip link set ligolo6 up >/dev/null 2>&1 || true
+      ip route replace 240.0.0.1/32 dev ligolo4 table 104
+      ip route replace 240.0.0.1/32 dev ligolo6 table 106
+      while ip rule del priority 1040 >/dev/null 2>&1; do :; done
+      while ip rule del priority 1060 >/dev/null 2>&1; do :; done
+      ip rule add fwmark 104 table 104 priority 1040
+      ip rule add fwmark 106 table 106 priority 1060
+
+      # Scope CONNMARK save/restore strictly to marks 104 (0x68) & 106 (0x6a) matching 0x60/0xf0
+      iptables -t mangle -A TM_MANGLE -m connmark --mark 0x60/0xf0 -j CONNMARK --restore-mark
+      for port in "\${PORTS[@]}"; do
+        for proto in tcp udp; do
+          if [[ "\$effective_policy" == "roundrobin" ]]; then
+            iptables -t mangle -A TM_MANGLE -p "\$proto" --dport "\$port" -m mark ! --mark 0x60/0xf0 -m statistic --mode nth --every 2 --packet 0 -j MARK --set-mark 104
+            iptables -t mangle -A TM_MANGLE -p "\$proto" --dport "\$port" -m mark ! --mark 0x60/0xf0 -j MARK --set-mark 106
+          elif [[ "\$effective_policy" == "v6" ]]; then
+            iptables -t mangle -A TM_MANGLE -p "\$proto" --dport "\$port" -m mark ! --mark 0x60/0xf0 -j MARK --set-mark 106
+          else
+            iptables -t mangle -A TM_MANGLE -p "\$proto" --dport "\$port" -m mark ! --mark 0x60/0xf0 -j MARK --set-mark 104
+          fi
+          iptables -t nat -A TM_PREROUTING -m addrtype --dst-type LOCAL -p "\$proto" --dport "\$port" -j DNAT --to-destination "240.0.0.1:\${port}"
+        done
+      done
+      iptables -t mangle -A TM_MANGLE -m mark --mark 0x60/0xf0 -j CONNMARK --save-mark
+      iptables -t nat -A TM_POSTROUTING -d 240.0.0.1/32 -o ligolo4 -j MASQUERADE
+      iptables -t nat -A TM_POSTROUTING -d 240.0.0.1/32 -o ligolo6 -j MASQUERADE
+      iptables -t filter -A TM_FORWARD -d 240.0.0.1/32 -o ligolo4 -j ACCEPT
+      iptables -t filter -A TM_FORWARD -d 240.0.0.1/32 -o ligolo6 -j ACCEPT
+      iptables -t filter -A TM_FORWARD -i ligolo4 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+      iptables -t filter -A TM_FORWARD -i ligolo6 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    else
+      ip tuntap add user root mode tun ligolo >/dev/null 2>&1 || true
+      ip link set ligolo up >/dev/null 2>&1 || true
+      ip route replace 240.0.0.1/32 dev ligolo
+      for port in "\${PORTS[@]}"; do
+        for proto in tcp udp; do
+          iptables -t nat -A TM_PREROUTING -m addrtype --dst-type LOCAL -p "\$proto" --dport "\$port" -j DNAT --to-destination "240.0.0.1:\${port}"
+        done
+      done
+      iptables -t nat -A TM_POSTROUTING -d 240.0.0.1/32 -o ligolo -j MASQUERADE
+      iptables -t filter -A TM_FORWARD -d 240.0.0.1/32 -o ligolo -j ACCEPT
+      iptables -t filter -A TM_FORWARD -i ligolo -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    fi
+  fi
 fi
 EOF
-  chmod 700 "$run_proxy"
+  chmod 755 "$dest_path"
 }
 
-setup_ligolo(){
-  local profile="$1" role="$2" mode="$3"
-  install_engine ligolo || return 1
-  local dir="$BASE/$profile" bh dialer
-  mkdir -p "$dir"
-  bh="$(bind_host)"
-  dialer="$(dialer_role_for ligolo "$mode")"
-  cleanup_profile_units "$profile" "$role"
+render_health_failover() {
+  local dest_path="${1:-${LIB_DIR}/health-failover.sh}"
+  local systemd_dir="${2:-$SYSTEMD_DIR}"
+  mkdir -p "$(dirname "$dest_path")" "$systemd_dir"
 
-  if [[ "$role" != "$dialer" ]]; then
-    read -r -p 'Ligolo-proxy control port [11601]: ' TUN_PORT
-    TUN_PORT="${TUN_PORT:-11601}"
-    valid_port "$TUN_PORT" || { err 'Invalid control port.'; return 1; }
-    TUN_PORT="$((10#$TUN_PORT))"
-    read -r -p 'Forwarded ports, comma-separated (e.g. 80,443,2053): ' raw
-    parse_ports "$raw" || return 1
-    check_port_conflicts tcp "$TUN_PORT" || return 1
+  cat > "$dest_path" <<EOF
+#!/usr/bin/env bash
+set -uo pipefail
 
-    local ifname="ligolo"
-    if [[ "$profile" != ligolo ]]; then
-      ifname="itun_${profile:0:10}"
-    fi
+CONF=$(printf '%q' "$CONFIG_FILE")
+FW_APPLY=$(printf '%q' "${LIB_DIR}/fw-apply.sh")
+RUN_DIR=$(printf '%q' "$RUN_DIR")
 
-    local cfg="${dir}/ligolo-ng.yaml"
-    if [[ "$mode" == 1 ]]; then
-      ensure_pkg socat || return 1
-      IFS=',' read -r -a arr <<< "$PORTS_CSV"
-      check_port_conflicts tcp "${arr[@]}" || return 1
-      cat > "$cfg" <<EOF
-interface:
-  ${ifname}:
-    routes:
-      - 240.0.0.1/32
-EOF
-      chmod 600 "$cfg"
-      # Wrapper script adds -daemon only when supported by installed ligolo-proxy binary
-      local run_proxy="${dir}/run-proxy.sh"
-      write_ligolo_proxy_runner "$run_proxy" "$bh" "$TUN_PORT" "$cfg"
-      make_unit "${UNIT_PREFIX}${profile}-proxy" /bin/bash "$run_proxy"
+# shellcheck source=/dev/null
+source "\$CONF"
 
-      local p socat_listen
-      for p in "${arr[@]}"; do
-        if has_ipv6; then
-          socat_listen="TCP6-LISTEN:${p},ipv6only=0,fork,reuseaddr"
-        else
-          socat_listen="TCP4-LISTEN:${p},fork,reuseaddr"
-        fi
-        make_unit "${UNIT_PREFIX}${profile}-fwd-${p}" "$(command -v socat)" "$socat_listen" "TCP:240.0.0.1:${p}"
-      done
-      save_state "$profile" "$role" ligolo "$TUN_PORT" "$PORTS_CSV" '' '' tun-pivot "$mode"
-      ok 'Ligolo-ng proxy and socat per-port forwarders started.'
-      cat <<MSG
-
-${YLW}Next step once the abroad agent connects:${RST}
-  Run menu option 12 -> "Ligolo-ng Auto-Bind & Start Route" on Iran!
-  It will inspect the connected agent ID in logs, configure autobind in
-  ${cfg}, ensure the '${ifname}' TUN route to 240.0.0.1/32 exists, and
-  restart the daemon automatically (persists across reboots/reconnects).
-
-  (Manual fallback if using an older pre-v0.8 binary without -daemon:
-   systemctl stop ${UNIT_PREFIX}${profile}-proxy
-   ${BIN}/ligolo-proxy -selfcert -laddr ${bh}:${TUN_PORT}
-   -> session -> interface_create --name ${ifname} -> start
-   -> ip route add 240.0.0.1/32 dev ${ifname} )
-MSG
+check_stack_up() {
+  local stack="\$1"
+  if [[ "\$CORE" == "ligolo" ]]; then
+    local st_file="\${RUN_DIR}/ligolo-\${stack}.status"
+    [[ -r "\$st_file" ]] && grep -q "^STATE=CONNECTED" "\$st_file"
+    return \$?
+  else
+    local host port
+    if [[ "\$stack" == "v4" ]]; then
+      host="\$KHAREJ_IPV4"
+      port="\$TUNNEL_PORT_V4"
     else
-      # Reverse mode: Abroad runs ligolo-proxy, Iran runs ligolo-agent and opens listeners
-      cat > "$cfg" <<EOF
-interface: {}
-EOF
-      chmod 600 "$cfg"
-      local run_proxy="${dir}/run-proxy.sh"
-      write_ligolo_proxy_runner "$run_proxy" "$bh" "$TUN_PORT" "$cfg"
-      make_unit "${UNIT_PREFIX}${profile}-proxy" /bin/bash "$run_proxy"
-      save_state "$profile" "$role" ligolo "$TUN_PORT" "$PORTS_CSV" '' '' tun-listener "$mode"
-      ok 'Ligolo-ng proxy (Abroad listener) started.'
-      echo -e "${YLW}Once Iran's ligolo-agent joins, attach to proxy and add listeners on Iran:${RST}"
-      echo "  systemctl stop ${UNIT_PREFIX}${profile}-proxy && ${BIN}/ligolo-proxy -selfcert -laddr ${bh}:${TUN_PORT}"
-      echo "  Inside ligolo console -> session (pick Iran agent), then run (use 0.0.0.0 if Iran has IPv6 disabled):"
-      local p
-      IFS=',' read -r -a arr <<< "$PORTS_CSV"
-      for p in "${arr[@]}"; do
-        echo "    listener_add --addr ${bh}:${p} --to 127.0.0.1:${p} --tcp"
-      done
+      host="\$(sed 's/^\\[//; s/\\]\$//' <<< "\$KHAREJ_IPV6")"
+      port="\$TUNNEL_PORT_V6"
     fi
-  else
-    read -r -p 'Remote host (IPv4 / IPv6 / DNS) of the proxy side: ' REMOTE_HOST
-    validate_remote_host "$REMOTE_HOST" || return 1
-    read -r -p 'Proxy control port [11601]: ' TUN_PORT
-    TUN_PORT="${TUN_PORT:-11601}"
-    valid_port "$TUN_PORT" || { err 'Invalid control port.'; return 1; }
-    TUN_PORT="$((10#$TUN_PORT))"
-    PORTS_CSV=""
-    local h; h="$(normalize_host "$REMOTE_HOST")"
-    make_unit "${UNIT_PREFIX}${profile}-agent" "$BIN/ligolo-agent" -connect "${h}:${TUN_PORT}" -ignore-cert -retry
-    save_state "$profile" "$role" ligolo "$TUN_PORT" '' '' "$REMOTE_HOST" tun-pivot "$mode"
-    ok 'Ligolo-ng agent installed and started (auto-retry enabled).'
-  fi
-}
-
-setup_waterwall(){
-  local profile="$1" role="$2" host="${3:-}" tun="$4" ports="$5" transport="$6" mode="$7"
-  install_engine waterwall || return 1
-  local dir="$BASE/$profile" name="${UNIT_PREFIX}${profile}-${role}" bh_raw
-  mkdir -p "$dir" "$dir/log" "$dir/libs"
-  bh_raw="$(bind_host_raw)"
-  cleanup_profile_units "$profile" "$role"
-
-  IFS=',' read -r -a arr <<< "$ports"
-  local port_expr use_hdr=0 out_port="${arr[0]}"
-  if ((${#arr[@]} == 1)); then
-    port_expr="${arr[0]}"
-    use_hdr=0
-  else
-    port_expr="[$(IFS=,; echo "${arr[*]}")]"
-    out_port='"dest_context->port"'
-    use_hdr=1
-  fi
-
-  local mux_s="" mux_c="" rev_s_next="bridge1" rev_c_next="peer_sock"
-  local dir_i_next="peer_sock" dir_a_next=""
-  if [[ "$transport" == mux ]]; then
-    mux_s='{ "name": "mux_s", "type": "MuxServer", "settings": { "flow-control": "credit", "adaptive-window": true, "keepalive": true }, "next": "NEXT_TARGET" },'
-    mux_c='{ "name": "mux_c", "type": "MuxClient", "settings": { "mode": "fixed-connections-count", "per-worker-connections-count": 8, "flow-control": "credit", "adaptive-window": true, "keepalive": true, "ping-interval": 5000, "tolerance-ms": 15000 }, "next": "peer_sock" },'
-    rev_s_next="mux_s"
-    rev_c_next="mux_c"
-    dir_i_next="mux_c"
-    dir_a_next="mux_s"
-  fi
-
-  local tun_json="${dir}/tunnel.json" core_json="${dir}/core.json"
-  local tcp_buf='"nodelay": true, "large-send-buffer": true, "large-recv-buffer": true'
-
-  if [[ "$mode" == 1 ]]; then
-    # Direct: Abroad dials Iran
-    if [[ "$role" == iran ]]; then
-      check_port_conflicts tcp "$tun" "${arr[@]}" || return 1
-      local hdr_node="" u_next="bridge2"
-      if ((use_hdr)); then
-        u_next="hdr_c"
-        hdr_node="{ \"name\": \"hdr_c\", \"type\": \"HeaderClient\", \"settings\": { \"data\": \"src_context->port\" }, \"next\": \"bridge2\" },"
-      fi
-      local mid_srv="" carrier_next="rev_srv"
-      if [[ "$transport" == mux ]]; then
-        carrier_next="mux_s"
-        mid_srv="${mux_s/NEXT_TARGET/rev_srv}"
-      fi
-      cat > "$tun_json" <<EOF
-{
-  "name": "iran_direct_${profile}",
-  "nodes": [
-    { "name": "users_in", "type": "TcpListener", "settings": { "address": "${bh_raw}", "port": ${port_expr}, ${tcp_buf} }, "next": "${u_next}" },
-    ${hdr_node}
-    { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" } },
-    { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" } },
-    { "name": "rev_srv", "type": "ReverseServer", "settings": {}, "next": "bridge1" },
-    ${mid_srv}
-    { "name": "peer_in", "type": "TcpListener", "settings": { "address": "${bh_raw}", "port": ${tun}, ${tcp_buf} }, "next": "${carrier_next}" }
-  ]
-}
-EOF
+    if [[ "\$PROTOCOL" == "brook-quic" ]]; then
+      ping -c 1 -W 2 "\$host" >/dev/null 2>&1
     else
-      local h_raw; h_raw="$(normalize_host_raw "$host")"
-      local hdr_node="" b1_next="core_out" mid_cli=""
-      if ((use_hdr)); then
-        b1_next="hdr_s"
-        hdr_node="{ \"name\": \"hdr_s\", \"type\": \"HeaderServer\", \"settings\": { \"override\": \"dest_context->port\" }, \"next\": \"core_out\" },"
-      fi
-      [[ "$transport" == mux ]] && mid_cli="$mux_c"
-      cat > "$tun_json" <<EOF
-{
-  "name": "abroad_direct_${profile}",
-  "nodes": [
-    { "name": "core_out", "type": "TcpConnector", "settings": { "address": "127.0.0.1", "port": ${out_port}, ${tcp_buf} } },
-    ${hdr_node}
-    { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" }, "next": "${b1_next}" },
-    { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" }, "next": "rev_cli" },
-    { "name": "rev_cli", "type": "ReverseClient", "settings": { "minimum-unused": 16, "unused-timeout-ms": 60000 }, "next": "${rev_c_next}" },
-    ${mid_cli}
-    { "name": "peer_sock", "type": "TcpConnector", "settings": { "address": "${h_raw}", "port": ${tun}, ${tcp_buf} } }
-  ]
-}
-EOF
+      python3 -c 'import socket,sys; f=socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET; s=socket.socket(f,socket.SOCK_STREAM); s.settimeout(3); s.connect((sys.argv[1],int(sys.argv[2]))); s.close()' "\$host" "\$port" >/dev/null 2>&1
     fi
-  else
-    # Reverse: Iran dials Abroad
-    if [[ "$role" == iran ]]; then
-      check_port_conflicts tcp "${arr[@]}" || return 1
-      local h_raw; h_raw="$(normalize_host_raw "$host")"
-      local hdr_node="" u_next="$dir_i_next" mid_cli=""
-      if ((use_hdr)); then
-        u_next="hdr_c"
-        hdr_node="{ \"name\": \"hdr_c\", \"type\": \"HeaderClient\", \"settings\": { \"data\": \"src_context->port\" }, \"next\": \"${dir_i_next}\" },"
-      fi
-      [[ "$transport" == mux ]] && mid_cli="$mux_c"
-      cat > "$tun_json" <<EOF
-{
-  "name": "iran_reverse_${profile}",
-  "nodes": [
-    { "name": "users_in", "type": "TcpListener", "settings": { "address": "${bh_raw}", "port": ${port_expr}, ${tcp_buf} }, "next": "${u_next}" },
-    ${hdr_node}
-    ${mid_cli}
-    { "name": "peer_sock", "type": "TcpConnector", "settings": { "address": "${h_raw}", "port": ${tun}, ${tcp_buf} } }
-  ]
-}
-EOF
-    else
-      check_port_conflicts tcp "$tun" || return 1
-      local after_srv="core_out" hdr_node="" mid_srv=""
-      if ((use_hdr)); then
-        after_srv="hdr_s"
-        hdr_node="{ \"name\": \"hdr_s\", \"type\": \"HeaderServer\", \"settings\": { \"override\": \"dest_context->port\" }, \"next\": \"core_out\" },"
-      fi
-      local in_next="$after_srv"
-      if [[ "$transport" == mux ]]; then
-        in_next="mux_s"
-        mid_srv="${mux_s/NEXT_TARGET/$after_srv}"
-      fi
-      cat > "$tun_json" <<EOF
-{
-  "name": "abroad_reverse_${profile}",
-  "nodes": [
-    { "name": "core_out", "type": "TcpConnector", "settings": { "address": "127.0.0.1", "port": ${out_port}, ${tcp_buf} } },
-    ${hdr_node}
-    ${mid_srv}
-    { "name": "peer_in", "type": "TcpListener", "settings": { "address": "${bh_raw}", "port": ${tun}, ${tcp_buf} }, "next": "${in_next}" }
-  ]
-}
-EOF
-    fi
+    return \$?
   fi
-
-  local workers=2 dns_strat="prefer-ipv4"
-  has_ipv6 || dns_strat="only-ipv4"
-  cat > "$core_json" <<EOF
-{
-  "log": {
-    "path": "log/",
-    "internal": { "loglevel": "WARN", "file": "internal.log", "console": false },
-    "core": { "loglevel": "INFO", "file": "core.log", "console": true },
-    "network": { "loglevel": "ERROR", "file": "network.log", "console": false },
-    "dns": { "loglevel": "ERROR", "file": "dns.log", "console": false }
-  },
-  "dns": { "domain-strategy": "${dns_strat}" },
-  "misc": {
-    "workers": ${workers},
-    "ram-profile": "server",
-    "mtu": 1500,
-    "splice": true,
-    "tcp-tune": true,
-    "try-enabling-bbr": false,
-    "libs-path": "libs/"
-  },
-  "configs": [ "tunnel.json" ]
-}
-EOF
-  chmod 600 "$tun_json" "$core_json"
-  make_unit_with_workdir "$dir" "$name" "$BIN/Waterwall" "--config:${core_json}"
-  save_state "$profile" "$role" waterwall "$tun" "$ports" "" "$host" "$transport" "$mode"
 }
 
-setup_rawtcp(){
-  local profile="$1" role="$2" host="${3:-}" ports="$4"
-  install_engine rawtcp || return 1
-  local p socat_listen socat_bin
-  socat_bin="$(command -v socat)"
-  cleanup_profile_units "$profile" "$role"
-  IFS=',' read -r -a arr <<< "$ports"
-  if has_ipv6; then
-    socat_listen="ipv6only=0,fork,reuseaddr"
-    local listen_cmd="TCP6-LISTEN"
+LAST_MODE="__INIT__"
+while true; do
+  v4_ok=0
+  v6_ok=0
+  check_stack_up v4 && v4_ok=1
+  check_stack_up v6 && v6_ok=1
+
+  target_mode=""
+  if (( v4_ok == 1 && v6_ok == 1 )); then
+    target_mode=""
+  elif (( v4_ok == 1 && v6_ok == 0 )); then
+    target_mode="v4"
+  elif (( v4_ok == 0 && v6_ok == 1 )); then
+    target_mode="v6"
   else
-    socat_listen="fork,reuseaddr"
-    local listen_cmd="TCP4-LISTEN"
+    target_mode=""
   fi
-  if [[ "$role" == iran ]]; then
-    check_port_conflicts tcp "${arr[@]}" || return 1
-    local h; h="$(normalize_host "$host")"
-    for p in "${arr[@]}"; do
-      make_unit "${UNIT_PREFIX}${profile}-iran-${p}" "$socat_bin" "${listen_cmd}:${p},${socat_listen}" "TCP:${h}:${p}"
+
+  if [[ "\$target_mode" != "\$LAST_MODE" ]]; then
+    mkdir -p "\$RUN_DIR"
+    if [[ "\$LAST_MODE" != "__INIT__" || -n "\$target_mode" ]]; then
+      printf '%s' "\$target_mode" > "\${RUN_DIR}/override.state"
+      "\$FW_APPLY" "\$target_mode" --keep-tuns || true
+      if [[ "\$LAST_MODE" != "__INIT__" ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl restart 'tm-socat-v6@*.service' >/dev/null 2>&1 || true
+      fi
+    fi
+    LAST_MODE="\$target_mode"
+  fi
+  sleep 10
+done
+EOF
+  chmod 755 "$dest_path"
+
+  if [[ "$ROLE" == "iran" && "$IP_MODE" == "both" ]]; then
+    cat > "${systemd_dir}/tm-health-failover.service" <<EOF
+[Unit]
+Description=Tunnel Manager Dual-Stack Health & Failover Watchdog
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${dest_path}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "${systemd_dir}/tm-health-failover.service"
+  fi
+}
+
+stop_all_tunnels() {
+  local systemd_dir="${1:-$SYSTEMD_DIR}"
+  local lib_dir="${2:-$LIB_DIR}"
+  if command -v systemctl >/dev/null 2>&1; then
+    local unit_file unit_name
+    shopt -s nullglob
+    for unit_file in "${systemd_dir}"/tm-*.service; do
+      unit_name="$(basename "$unit_file")"
+      [[ "$unit_name" == *"@.service" ]] && continue
+      systemctl stop "$unit_name" >/dev/null 2>&1 || true
+      systemctl disable "$unit_name" >/dev/null 2>&1 || true
     done
-    save_state "$profile" iran rawtcp "" "$ports" "" "$host" raw-tcp 1
+    shopt -u nullglob
+    rm -f "${systemd_dir}"/tm-*.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl reset-failed 'tm-*' >/dev/null 2>&1 || true
+  fi
+  if [[ -x "${lib_dir}/fw-flush.sh" ]]; then
+    "${lib_dir}/fw-flush.sh" || true
   else
-    check_port_conflicts tcp "${arr[@]}" || return 1
-    for p in "${arr[@]}"; do
-      make_unit "${UNIT_PREFIX}${profile}-abroad-${p}" "$socat_bin" "${listen_cmd}:${p},${socat_listen}" "TCP:127.0.0.1:${p}"
-    done
-    save_state "$profile" abroad rawtcp "" "$ports" "" "" raw-tcp 1
+    local tmp_flush
+    tmp_flush="$(mktemp)"
+    render_fw_flush "$tmp_flush"
+    "$tmp_flush" || true
+    rm -f "$tmp_flush"
   fi
 }
 
-# ---------------------------------------------------------------------------
-# Main Setup Wizard
-# ---------------------------------------------------------------------------
-setup_flow(){
-  local role="$1" rc=0 transport="" mode=0 accept_udp="false"
-  CURRENT_UNITS=()
-  select_engine || return 1
+deploy_tunnel() {
+  load_config "$CONFIG_FILE"
+  validate_core_protocol_direction "$CORE" "$PROTOCOL" "$DIRECTION" || {
+    log_err "Invalid core/protocol/direction combination: ${CORE} / ${PROTOCOL} / ${DIRECTION}"
+    return 1
+  }
 
-  echo
-  read -r -p "Profile name [default: ${ENGINE}]: " PROFILE
-  PROFILE="${PROFILE:-$ENGINE}"
-  validate_profile_name "$PROFILE" || return 1
+  local ssh_ports tports
+  ssh_ports="$(detect_ssh_ports)"
+  if [[ "$IP_MODE" == "v4" ]]; then
+    tports="$TUNNEL_PORT_V4"
+  elif [[ "$IP_MODE" == "v6" ]]; then
+    tports="$TUNNEL_PORT_V6"
+  else
+    tports="${TUNNEL_PORT_V4},${TUNNEL_PORT_V6}"
+  fi
 
-  local modes; modes="$(engine_modes "$ENGINE")"
-  case "$modes" in
-    both)
-      echo
-      echo 'Connection direction:'
-      echo '  1) Direct  - abroad side dials in to Iran listener'
-      echo '  2) Reverse - Iran dials out to abroad listener (Iran still opens public ports)'
-      read -r -p 'Choice [1]: ' mode; mode="${mode:-1}"
-      [[ "$mode" == 1 || "$mode" == 2 ]] || { err 'Invalid choice.'; return 1; }
-      ;;
-    direct)
-      mode=1
-      info "${ENGINE} uses Direct mode (Iran opens public ports; abroad connects to Iran)."
-      ;;
-    reverse)
-      mode=2
-      info "${ENGINE} uses Reverse mode (Iran opens public ports and dials out to abroad)."
-      ;;
-  esac
+  if [[ "$ROLE" == "iran" ]]; then
+    validate_disjoint_ports "$FWD_PORTS" "$tports" "$ssh_ports" || return 1
+  else
+    validate_disjoint_ports "" "$tports" "$ssh_ports" || return 1
+  fi
 
-  ensure_dualstack_ready
+  ensure_dependencies
+  stop_all_tunnels "$SYSTEMD_DIR" "$LIB_DIR"
+  mkdir -p "$CONF_DIR" "$CERT_DIR" "$LIB_DIR" "$RUN_DIR"
+  rm -f "${RUN_DIR}/override.state" "${RUN_DIR}"/ligolo-*.status
 
-  case "$ENGINE" in
-    ligolo)
-      setup_ligolo "$PROFILE" "$role" "$mode" || rc=$?
-      ;;
-    rawtcp)
-      if [[ "$role" == iran ]]; then
-        read -r -p 'Abroad host (IPv4 / IPv6 / DNS) for direct TCP forward: ' REMOTE_HOST
-        validate_remote_host "$REMOTE_HOST" || return 1
-      else
-        REMOTE_HOST=""
-      fi
-      read -r -p 'Ports to forward, comma-separated (e.g. 80,443,5201): ' raw
-      parse_ports "$raw" || return 1
-      setup_rawtcp "$PROFILE" "$role" "${REMOTE_HOST:-}" "$PORTS_CSV" || rc=$?
-      ;;
-    waterwall)
-      local dialer; dialer="$(dialer_role_for waterwall "$mode")"
-      if [[ "$role" == "$dialer" ]]; then
-        read -r -p 'Remote host (IPv4 / IPv6 / DNS) of the other side: ' REMOTE_HOST
-        validate_remote_host "$REMOTE_HOST" || return 1
-      else
-        REMOTE_HOST=""
-      fi
-      read -r -p 'Tunnel control port (e.g. 7000): ' TUN_PORT
-      valid_port "$TUN_PORT" || { err 'Invalid control port.'; return 1; }
-      TUN_PORT="$((10#$TUN_PORT))"
-      read -r -p 'Public ports to forward, comma-separated (e.g. 80,443,2053): ' raw
-      parse_ports "$raw" || return 1
-      for p in "${PORT_ARRAY[@]}"; do
-        [[ "$p" != "$TUN_PORT" ]] || { err 'Control port cannot match a forwarded port.'; return 1; }
-      done
-      echo 'WaterWall transport:  1) tcp (raw)   2) mux (MuxClient/MuxServer credit flow)'
-      read -r -p 'Choice [1]: ' wt; wt="${wt:-1}"
-      case "$wt" in 1) transport=tcp ;; 2) transport=mux ;; *) err 'Invalid transport.'; return 1 ;; esac
-      setup_waterwall "$PROFILE" "$role" "${REMOTE_HOST:-}" "$TUN_PORT" "$PORTS_CSV" "$transport" "$mode" || rc=$?
-      ;;
-    *)
-      ask_flexible "$ENGINE" "$role" "$mode" 1 || return 1
-      local p
-      for p in "${PORT_ARRAY[@]}"; do
-        [[ "$p" != "$TUN_PORT" ]] || { err 'The control port must not match any forwarded port.'; return 1; }
-      done
-      case "$ENGINE" in
-        gost)
-          echo
-          echo 'GOST transport:'
-          echo '  1) mtcp-yamux  (Multiplexed TCP + YAMUX)   [Recommended]'
-          echo '  2) mtcp-smux   (Multiplexed TCP + SMUX)'
-          echo '  3) tcp         (Raw TCP relay baseline)'
-          echo '  4) ws          (Plain WebSocket)'
-          echo '  5) wss         (WebSocket over TLS)'
-          echo '  6) mwss        (Multiplexed WebSocket over TLS)'
-          echo '  7) tls         (TLS)'
-          echo '  8) mtls        (Multiplexed TLS)'
-          echo '  9) quic        (QUIC over UDP - no TCP head-of-line blocking)'
-          echo ' 10) kcp         (KCP over UDP - low latency on packet loss)'
-          read -r -p 'Transport [1]: ' gt; gt="${gt:-1}"
-          case "$gt" in
-            1) transport=mtcp-yamux ;; 2) transport=mtcp-smux ;; 3) transport=tcp ;;
-            4) transport=ws ;; 5) transport=wss ;; 6) transport=mwss ;;
-            7) transport=tls ;; 8) transport=mtls ;; 9) transport=quic ;; 10) transport=kcp ;;
-            *) err 'Invalid GOST transport.'; return 1 ;;
-          esac
-          setup_gost "$PROFILE" "$role" "${REMOTE_HOST:-}" "$TUN_PORT" "$PORTS_CSV" "$TOKEN" "$transport" "$mode" || rc=$?
-          ;;
-        brook)
-          echo
-          echo 'Brook transport:'
-          echo '  1) ws      (WebSocket + Brook encryption, works with raw IP/IPv6) [Default]'
-          echo '  2) server  (Standard Brook TCP+UDP encrypted, lowest overhead)'
-          echo '  3) wss     (WebSocket over TLS + Chrome TLS fingerprint)'
-          echo '  4) quic    (QUIC over UDP)'
-          read -r -p 'Transport [1]: ' bt; bt="${bt:-1}"
-          case "$bt" in
-            1) transport=ws ;; 2) transport=server ;; 3) transport=wss ;; 4) transport=quic ;;
-            *) err 'Invalid Brook transport.'; return 1 ;;
-          esac
-          if [[ "$transport" != server ]]; then
-            read -r -p 'Disable inner Brook encryption (--withoutBrookProtocol)? [y/N]: ' nb
-            if [[ "${nb,,}" == y || "${nb,,}" == yes ]]; then
-              transport="${transport}:raw"
-            else
-              transport="${transport}:enc"
-            fi
-          fi
-          setup_brook "$PROFILE" "$role" "${REMOTE_HOST:-}" "$TUN_PORT" "$PORTS_CSV" "$TOKEN" "$transport" || rc=$?
-          ;;
-        wstunnel)
-          echo
-          echo 'Wstunnel transport:'
-          echo '  1) wss  (WebSocket over TLS - blends with HTTPS) [Default]'
-          echo '  2) ws   (Plain WebSocket without TLS - for raw WS comparison)'
-          read -r -p 'Transport [1]: ' wt2; wt2="${wt2:-1}"
-          case "$wt2" in 1) transport=wss ;; 2) transport=ws ;; *) err 'Invalid transport.'; return 1 ;; esac
-          setup_wstunnel "$PROFILE" "$role" "${REMOTE_HOST:-}" "$TUN_PORT" "$PORTS_CSV" "$TOKEN" "$transport" "$mode" || rc=$?
-          ;;
-        chisel)
-          echo
-          echo 'Chisel transport:  1) http (faster)   2) https (TLS encrypted)'
-          read -r -p 'Transport [1]: ' ct; ct="${ct:-1}"
-          case "$ct" in 1) transport=http ;; 2) transport=https ;; *) err 'Invalid transport.'; return 1 ;; esac
-          setup_chisel "$PROFILE" "$role" "${REMOTE_HOST:-}" "$TUN_PORT" "$PORTS_CSV" "$TOKEN" "$transport" "$mode" || rc=$?
-          ;;
-        backhaul)
-          echo
-          echo 'Backhaul transport: tcp / tcpmux / ws / wss / wsmux / wssmux'
-          read -r -p 'Transport [tcpmux]: ' transport; transport="${transport:-tcpmux}"
-          [[ "$transport" =~ ^(tcp|tcpmux|ws|wss|wsmux|wssmux)$ ]] || { err 'Invalid Backhaul transport.'; return 1; }
-          read -r -p 'Enable UDP forwarding (accept_udp)? [y/N]: ' au
-          [[ "${au,,}" == y || "${au,,}" == yes ]] && accept_udp="true" || accept_udp="false"
-          setup_backhaul "$PROFILE" "$role" "${REMOTE_HOST:-}" "$TUN_PORT" "$PORTS_CSV" "$TOKEN" "$transport" "$accept_udp" || rc=$?
-          ;;
-        frp)
-          echo
-          echo 'FRP transport:  1) tcp   2) kcp (UDP)   3) quic (UDP)   4) websocket'
-          read -r -p 'Transport [1]: ' ft; ft="${ft:-1}"
-          case "$ft" in
-            1) transport=tcp ;; 2) transport=kcp ;; 3) transport=quic ;; 4) transport=websocket ;;
-            *) err 'Invalid FRP transport.'; return 1 ;;
-          esac
-          setup_frp "$PROFILE" "$role" "${REMOTE_HOST:-}" "$TUN_PORT" "$PORTS_CSV" "$TOKEN" "$transport" "$mode" || rc=$?
-          ;;
-        rathole)
-          echo
-          echo 'Rathole transport:  1) tcp   2) websocket   3) noise (X25519 encrypted)'
-          read -r -p 'Transport [1]: ' rt; rt="${rt:-1}"
-          case "$rt" in
-            1) transport=tcp ;; 2) transport=websocket ;; 3) transport=noise ;;
-            *) err 'Invalid Rathole transport.'; return 1 ;;
-          esac
-          setup_rathole "$PROFILE" "$role" "${REMOTE_HOST:-}" "$TUN_PORT" "$PORTS_CSV" "$TOKEN" "$transport" || rc=$?
-          ;;
-      esac
-      ;;
-  esac
-
-  if ((rc == 0)); then
-    echo
-    [[ "$ENGINE" == ligolo ]] && return 0
-    ok "Profile '${PROFILE}' (${role}) configured and active."
-    local mode_label; [[ "$mode" == 1 ]] && mode_label=Direct || mode_label=Reverse
-    echo "Profile: $PROFILE | Engine: $ENGINE | Transport: ${transport:-raw} | Role: $role | Mode: $mode_label"
-    [[ -n "${TUN_PORT:-}" ]] && echo "Control port: $TUN_PORT | Forwarded ports: $PORTS_CSV" || echo "Forwarded ports: $PORTS_CSV"
-
-    local dialer ctrl_owner ctrl_proto="tcp"
-    dialer="$(dialer_role_for "$ENGINE" "$mode")"
-    [[ "$mode" == 1 ]] && ctrl_owner=iran || ctrl_owner=abroad
-    [[ "${transport:-}" =~ ^(quic|kcp|.*quic.*)$ ]] && ctrl_proto="udp"
-
-    echo -e "${YLW}Firewall / Datacenter panel checklist:${RST}"
-    if [[ -n "${TUN_PORT:-}" ]]; then
-      echo "  - Control port ${TUN_PORT}/${ctrl_proto} on ${ctrl_owner^^}"
-      [[ "$ENGINE" == frp && "$ctrl_proto" == udp ]] && echo "  - Also open ${TUN_PORT}/tcp on ${ctrl_owner^^} (FRP control fallback)"
-    fi
-    echo "  - Forwarded ports ${PORTS_CSV} (tcp) on IRAN"
-    [[ "$ENGINE" == brook ]] && echo "  - Brook also relays UDP on ${PORTS_CSV}; open UDP if needed."
-
-    if [[ -n "${TOKEN:-}" && "$role" != "$dialer" ]]; then
-      warn "Now run option $([[ "$role" == iran ]] && echo 2 || echo 1) on the OTHER server with:"
-      echo "  Engine=$ENGINE | Profile=$PROFILE | Mode=$mode_label | Transport=${transport} | ControlPort=$TUN_PORT | Ports=$PORTS_CSV"
-      echo "  Token: $TOKEN"
+  if [[ "$CORE" == "brook" && ( "$PROTOCOL" == "brook-wss" || "$PROTOCOL" == "brook-quic" ) && "$CERT_MODE" == "selfsigned" ]]; then
+    ensure_tls_certs "$CERT_DIR" "$TLS_SNI" "brook"
+  fi
+  if [[ "$CORE" == "ligolo" && "$CERT_MODE" == "selfsigned" ]]; then
+    ensure_tls_certs "$CERT_DIR" "$TLS_SNI" "ligolo"
+    if [[ "$ROLE" == "iran" && "$DIRECTION" == "reverse" ]]; then
+      LIGOLO_FINGERPRINT="$(get_cert_sha256 "${CERT_DIR}/ligolo.crt")"
+      save_config "$CONFIG_FILE"
     fi
   fi
-  return "$rc"
-}
 
-# ---------------------------------------------------------------------------
-# Ligolo-ng v0.8+ Auto-Bind Helper
-# ---------------------------------------------------------------------------
-ligolo_autobind_helper(){
-  echo -e "${CYN}=== Ligolo-ng Auto-Bind & TUN Route Helper ===${RST}"
-  local st files=() i=0
-  while IFS= read -r st; do files+=("$st"); done < <(find "$PROFILES_DIR" -maxdepth 1 -name '*.iran.state' -type f 2>/dev/null | sort || true)
-  local lig_profiles=() f
-  for f in "${files[@]}"; do
-    # shellcheck disable=SC1090
-    ( . "$f"; [[ "$ENGINE" == ligolo && "$MODE" == 1 ]] ) && lig_profiles+=("$f")
-  done
-  if ((${#lig_profiles[@]} == 0)); then
-    warn 'No Direct-mode Ligolo-ng Iran profile found.'
-    return 0
-  fi
-  for f in "${lig_profiles[@]}"; do
-    i=$((i + 1))
-    echo "  ${i}) $(basename "$f" .iran.state)"
-  done
-  read -r -p 'Select profile [1]: ' idx; idx="${idx:-1}"
-  [[ "$idx" =~ ^[0-9]+$ ]] && ((idx >= 1 && idx <= ${#lig_profiles[@]})) || { err 'Invalid choice.'; return 1; }
-  local chosen="${lig_profiles[$((idx - 1))]}"
-  # shellcheck disable=SC1090
-  . "$chosen"
+  render_ligolo_ctl "${LIB_DIR}/ligolo-ctl.py"
+  render_fw_flush "${LIB_DIR}/fw-flush.sh"
+  render_fw_apply "${LIB_DIR}/fw-apply.sh" "${LIB_DIR}/fw-flush.sh"
 
-  local unit="${UNIT_PREFIX}${PROFILE}-proxy.service"
-  local cfg="${BASE}/${PROFILE}/ligolo-ng.yaml"
-  local ifname="ligolo"
-  [[ "$PROFILE" != ligolo ]] && ifname="itun_${PROFILE:0:10}"
-
-  local agent_id
-  agent_id="$(journalctl -u "$unit" -n 200 --no-pager 2>/dev/null | grep -oE 'id="?([0-9A-Za-z_-]+)"?' | tail -n1 | sed -E 's/^id="?([^"]+)"?$/\1/' || true)"
-  if [[ -z "$agent_id" ]]; then
-    warn "Could not find an 'Agent joined ... id=...' line in ${unit} logs yet."
-    read -r -p 'Enter the agent SessionID manually (or press Enter to cancel): ' agent_id
-    [[ -n "$agent_id" ]] || return 0
+  if [[ "$CORE" == "brook" ]]; then
+    render_brook_units "$SYSTEMD_DIR" "$LIB_DIR"
   else
-    ok "Detected connected agent SessionID: ${agent_id}"
+    render_ligolo_units "$SYSTEMD_DIR" "$LIB_DIR"
   fi
+  render_socat_units "$SYSTEMD_DIR" "$LIB_DIR" "$RUN_DIR"
+  render_health_failover "${LIB_DIR}/health-failover.sh" "$SYSTEMD_DIR"
 
-  cat > "$cfg" <<EOF
-daemon: true
-agent:
-  ${agent_id}:
-    autobind: true
-    interface: ${ifname}
-interface:
-  ${ifname}:
-    routes:
-      - 240.0.0.1/32
-EOF
-  chmod 600 "$cfg"
+  apply_sysctl_tuning "$SYSCTL_FILE"
+  "${LIB_DIR}/fw-apply.sh"
 
-  if ! ip link show "$ifname" >/dev/null 2>&1; then
-    ip tuntap add user root mode tun "$ifname" 2>/dev/null || true
-    ip link set "$ifname" up 2>/dev/null || true
-  fi
-  ip route replace 240.0.0.1/32 dev "$ifname" 2>/dev/null || true
-
-  systemctl restart "$unit"
-  sleep 2
-  systemctl status "$unit" --no-pager -n 10 || true
-  echo
-  ip route show dev "$ifname" 2>/dev/null || warn "Interface ${ifname} not up yet; check 'journalctl -u ${unit} -n 50'."
-}
-
-# ---------------------------------------------------------------------------
-# Status, Resource Profiling, Logs, Service Control, Uninstall
-# ---------------------------------------------------------------------------
-print_unit_resources(){
-  local unit="$1" pid rss cpu_ns restarts state active_since fds
-  state="$(systemctl is-active "$unit" 2>/dev/null || echo inactive)"
-  pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || echo 0)"
-  restarts="$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || echo 0)"
-  active_since="$(systemctl show -p ActiveEnterTimestamp --value "$unit" 2>/dev/null || echo -)"
-  if [[ "$pid" =~ ^[0-9]+$ ]] && ((pid > 0)) && [[ -d "/proc/$pid" ]]; then
-    rss="$(ps -p "$pid" -o rss= 2>/dev/null | awk '{printf "%.1f MB", $1/1024}')"
-    cpu_ns="$(ps -p "$pid" -o %cpu= 2>/dev/null | xargs || echo 0)"
-    fds="$(ls -1 "/proc/$pid/fd" 2>/dev/null | wc -l || echo '?')"
-    printf "  %-32s %-10s PID=%-7s RSS=%-10s CPU=%-5s%% FDs=%-5s Restarts=%s\n" "$unit" "$state" "$pid" "$rss" "$cpu_ns" "$fds" "$restarts"
-  else
-    printf "  %-32s %-10s (not running, Restarts=%s, Since=%s)\n" "$unit" "$state" "$restarts" "$active_since"
-  fi
-}
-
-status_all(){
-  echo -e "${CYN}=== Managed Tunnel Services & Live Resources ===${RST}"
-  local units=() u
-  while IFS= read -r u; do
-    [[ -n "$u" ]] && units+=("$u")
-  done < <(systemctl list-unit-files --no-legend "${UNIT_PREFIX}*.service" 2>/dev/null | awk '{print $1}' | sort || true)
-
-  if ((${#units[@]} == 0)); then
-    warn 'No managed tunnel services installed.'
-  else
-    for u in "${units[@]}"; do
-      print_unit_resources "$u"
-    done
-  fi
-
-  echo
-  echo -e "${CYN}=== Configured Profiles ===${RST}"
-  local sf found=0
-  while IFS= read -r sf; do
-    found=1
-    # shellcheck disable=SC1090
-    (
-      . "$sf"
-      local m="Direct"; [[ "${MODE:-1}" == 2 ]] && m="Reverse"
-      echo "  - ${PROFILE} (${ROLE}) | engine=${ENGINE} | transport=${TRANSPORT} | mode=${m} | ctrl=${TUN_PORT:-none} | ports=${PORTS:-none} | remote=${REMOTE_HOST:-listener}"
-    )
-  done < <(find "$PROFILES_DIR" -maxdepth 1 -name '*.state' -type f 2>/dev/null | sort || true)
-  ((found)) || echo '  (none)'
-
-  echo
-  echo -e "${CYN}=== Listening TCP/UDP Ports ===${RST}"
-  ss -lntup 2>/dev/null | head -n 60 || true
-
-  echo
-  local v6_avail="no" v6only="n/a"
-  has_ipv6 && v6_avail="yes"
-  v6only="$(sysctl -n net.ipv6.bindv6only 2>/dev/null || echo unknown)"
-  echo "IPv6 stack active: ${v6_avail} | net.ipv6.bindv6only=${v6only} (0 = [::] serves IPv4+IPv6 simultaneously)"
-}
-
-pick_unit(){
-  local units=() u i=0
-  while IFS= read -r u; do
-    [[ -n "$u" ]] && units+=("$u")
-  done < <(systemctl list-unit-files --no-legend "${UNIT_PREFIX}*.service" 2>/dev/null | awk '{print $1}' | sort || true)
-  ((${#units[@]})) || { warn 'No managed services found.'; return 1; }
-  echo
-  for u in "${units[@]}"; do
-    i=$((i + 1))
-    echo "  ${i}) ${u} ($(systemctl is-active "$u" 2>/dev/null || echo unknown))"
-  done
-  read -r -p 'Select service number: ' idx
-  [[ "$idx" =~ ^[0-9]+$ ]] && ((idx >= 1 && idx <= ${#units[@]})) || { err 'Invalid choice.'; return 1; }
-  PICKED_UNIT="${units[$((idx - 1))]}"
-}
-
-show_logs(){
-  pick_unit || return 0
-  read -r -p 'Follow live logs? [y/N]: ' f
-  if [[ "${f,,}" == y || "${f,,}" == yes ]]; then
-    journalctl -u "$PICKED_UNIT" -n 50 -f || true
-  else
-    journalctl -u "$PICKED_UNIT" -n 120 --no-pager || true
-  fi
-}
-
-service_action(){
-  local action="$1"
-  [[ "$action" =~ ^(start|stop|restart)$ ]] || { err 'Invalid action.'; return 1; }
-  echo "  1) Apply '${action}' to ALL managed services"
-  echo "  2) Apply '${action}' to ONE service"
-  read -r -p 'Choice [1]: ' sc; sc="${sc:-1}"
-  if [[ "$sc" == 2 ]]; then
-    pick_unit || return 0
-    systemctl "$action" "$PICKED_UNIT" || warn "Failed to ${action} ${PICKED_UNIT}"
-    ok "${action} applied to ${PICKED_UNIT}."
-    return 0
-  fi
-  local f unit found=0
-  for f in /etc/systemd/system/${UNIT_PREFIX}*.service; do
-    [[ -e "$f" ]] || continue
-    found=1
-    unit="$(basename "$f")"
-    systemctl "$action" "$unit" || warn "Failed to ${action}: ${unit}"
-  done
-  ((found)) || warn 'No managed services found.'
   systemctl daemon-reload
-  ok "Action '${action}' applied to all managed services."
-}
-
-uninstall_menu(){
-  echo
-  echo '  1) Uninstall a SINGLE profile'
-  echo '  2) Uninstall ALL tunnels, configs and manager-installed binaries'
-  read -r -p 'Choice: ' uc
-  case "$uc" in
-    1)
-      local sfs=() sf i=0
-      while IFS= read -r sf; do sfs+=("$sf"); done < <(find "$PROFILES_DIR" -maxdepth 1 -name '*.state' -type f 2>/dev/null | sort || true)
-      ((${#sfs[@]})) || { warn 'No installed profiles found.'; return 0; }
-      for sf in "${sfs[@]}"; do
-        i=$((i + 1))
-        echo "  ${i}) $(basename "$sf" .state)"
-      done
-      read -r -p 'Select profile number to remove: ' idx
-      [[ "$idx" =~ ^[0-9]+$ ]] && ((idx >= 1 && idx <= ${#sfs[@]})) || { err 'Invalid choice.'; return 1; }
-      local target="${sfs[$((idx - 1))]}"
-      # shellcheck disable=SC1090
-      . "$target"
-      cleanup_profile_units "$PROFILE" "$ROLE"
-      rm -f "$target"
-      # Remove profile directory only if no other role state uses it
-      if ! find "$PROFILES_DIR" -maxdepth 1 -name "${PROFILE}.*.state" -type f 2>/dev/null | grep -q .; then
-        rm -rf "${BASE:?}/${PROFILE}"
-      fi
-      ok "Removed profile '${PROFILE}' (${ROLE})."
-      ;;
-    2)
-      echo -e "${RED}This removes every ${UNIT_PREFIX}*.service, ${BASE}, and binaries installed by ${APP}.${RST}"
-      read -r -p 'Type DELETE to confirm: ' confirm
-      [[ "$confirm" == DELETE ]] || { warn 'Cancelled.'; return 0; }
-      local f unit marker binname
-      for f in /etc/systemd/system/${UNIT_PREFIX}*.service; do
-        [[ -e "$f" ]] || continue
-        unit="$(basename "$f")"
-        systemctl disable --now "$unit" >/dev/null 2>&1 || true
-        rm -f "$f"
-      done
-      systemctl daemon-reload
-      for marker in "$BASE"/.owns-*; do
-        [[ -e "$marker" ]] || continue
-        binname="${marker##*.owns-}"
-        rm -f "${BIN}/${binname}"
-      done
-      rm -rf "$BASE" "$LOG_DIR"
-      ok 'All managed services, profiles, and binaries removed.'
-      ;;
-    *) warn 'Invalid choice.' ;;
-  esac
-}
-
-# ---------------------------------------------------------------------------
-# IPv6 Dual-Stack & Connectivity Probe
-# ---------------------------------------------------------------------------
-check_ipv6_dualstack(){
-  echo -e "${CYN}=== IPv4 / IPv6 Dual-Stack Diagnostic ===${RST}"
-  if has_ipv6; then
-    ok 'Kernel IPv6 stack is active (/proc/net/if_inet6 present).'
-  else
-    warn 'Kernel IPv6 is disabled (net.ipv6.conf.all.disable_ipv6=1 or no IPv6 interface).'
-  fi
-  local v
-  v="$(sysctl -n net.ipv6.bindv6only 2>/dev/null || echo unknown)"
-  echo "net.ipv6.bindv6only = ${v}"
-  if [[ "$v" == "1" ]]; then
-    warn '[::] listeners will NOT accept IPv4 connections while net.ipv6.bindv6only=1.'
-    read -r -p 'Set net.ipv6.bindv6only=0 now and persist it? [Y/n]: ' ans
-    ans="${ans:-y}"
-    if [[ "${ans,,}" == y || "${ans,,}" == yes ]]; then
-      sysctl -w net.ipv6.bindv6only=0 >/dev/null
-      echo 'net.ipv6.bindv6only = 0' > "/etc/sysctl.d/99-${APP}.conf"
-      ok "Applied and saved to /etc/sysctl.d/99-${APP}.conf. Restart tunnel services to rebind."
-    fi
-  elif [[ "$v" == "0" ]]; then
-    ok 'net.ipv6.bindv6only=0: [::] listeners accept both IPv4 and IPv6 simultaneously.'
-  fi
-  echo
-  read -r -p 'Test TCP reachability to a remote host:port? (press Enter to skip, or enter host): ' th
-  if [[ -n "$th" ]]; then
-    read -r -p 'Port: ' tp
-    valid_port "$tp" || { err 'Invalid port.'; return 1; }
-    local raw_h; raw_h="$(normalize_host_raw "$th")"
-    python3 - "$raw_h" "$tp" <<'PY'
-import socket, sys, time
-host, port = sys.argv[1], int(sys.argv[2])
-for fam, label in ((socket.AF_INET, "IPv4"), (socket.AF_INET6, "IPv6")):
-    try:
-        infos = socket.getaddrinfo(host, port, fam, socket.SOCK_STREAM)
-    except socket.gaierror as e:
-        print(f"  [{label}] DNS/address unavailable: {e}")
-        continue
-    for _, socktype, proto, _, sa in infos[:1]:
-        t0 = time.perf_counter()
-        s = socket.socket(fam, socktype, proto)
-        s.settimeout(4.0)
-        try:
-            s.connect(sa)
-            ms = (time.perf_counter() - t0) * 1000
-            print(f"  [{label}] Connected to {sa[0]}:{port} in {ms:.2f} ms")
-        except Exception as e:
-            print(f"  [{label}] Failed ({sa[0]}:{port}): {e}")
-        finally:
-            s.close()
-PY
-  fi
-}
-
-# ---------------------------------------------------------------------------
-# Benchmark & Stability Suite (Throughput, Mux, Latency, RAM/CPU, Soak)
-# ---------------------------------------------------------------------------
-snapshot_resources(){
-  local u
-  while IFS= read -r u; do
-    [[ -n "$u" ]] && print_unit_resources "$u"
-  done < <(systemctl list-units --state=active --type=service --no-legend "${UNIT_PREFIX}*.service" 2>/dev/null | awk '{print $1}' | sort || true)
-}
-
-tcp_latency_probe(){
-  read -r -p 'Target host (e.g. Iran IP or 127.0.0.1) [127.0.0.1]: ' h; h="${h:-127.0.0.1}"
-  read -r -p 'Target forwarded port: ' p
-  valid_port "$p" || { err 'Invalid port.'; return 1; }
-  read -r -p 'Number of TCP connect probes [20]: ' cnt; cnt="${cnt:-20}"
-  [[ "$cnt" =~ ^[0-9]+$ ]] && ((cnt >= 1 && cnt <= 500)) || { err 'Invalid count.'; return 1; }
-  local raw_h; raw_h="$(normalize_host_raw "$h")"
-  info "Probing TCP connect RTT to ${raw_h}:${p} (${cnt} samples) ..."
-  python3 - "$raw_h" "$p" "$cnt" <<'PY'
-import socket, statistics, sys, time
-host, port, cnt = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-samples, fails = [], 0
-for _ in range(cnt):
-    t0 = time.perf_counter()
-    try:
-        with socket.create_connection((host, port), timeout=5.0):
-            samples.append((time.perf_counter() - t0) * 1000.0)
-    except Exception:
-        fails += 1
-    time.sleep(0.1)
-if not samples:
-    print(f"All {cnt} TCP probes failed.")
-    sys.exit(1)
-s = sorted(samples)
-p95 = s[min(len(s) - 1, int(0.95 * len(s)))]
-jit = statistics.stdev(samples) if len(samples) > 1 else 0.0
-print(f"Success: {len(samples)}/{cnt} | Failures: {fails}")
-print(f"RTT ms -> min: {min(samples):.2f} | avg: {statistics.mean(samples):.2f} | p95: {p95:.2f} | max: {max(samples):.2f} | jitter(sd): {jit:.2f}")
-PY
-}
-
-stability_soak_test(){
-  read -r -p 'Target host (e.g. Iran IP or 127.0.0.1) [127.0.0.1]: ' h; h="${h:-127.0.0.1}"
-  read -r -p 'Target forwarded port: ' p
-  valid_port "$p" || { err 'Invalid port.'; return 1; }
-  read -r -p 'Concurrent keepalive connections to hold [16]: ' conns; conns="${conns:-16}"
-  read -r -p 'Duration in seconds [60]: ' dur; dur="${dur:-60}"
-  [[ "$conns" =~ ^[0-9]+$ ]] && ((conns >= 1 && conns <= 256)) || { err 'Invalid connection count.'; return 1; }
-  [[ "$dur" =~ ^[0-9]+$ ]] && ((dur >= 5 && dur <= 3600)) || { err 'Invalid duration.'; return 1; }
-
-  echo -e "${CYN}--- Initial Tunnel Resource Snapshot ---${RST}"
-  snapshot_resources
-
-  local raw_h; raw_h="$(normalize_host_raw "$h")"
-  info "Holding ${conns} concurrent TCP connections to ${raw_h}:${p} for ${dur}s (sampling every 10s)..."
-  python3 - "$raw_h" "$p" "$conns" "$dur" <<'PY' &
-import socket, sys, time
-host, port, conns, dur = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-socks = []
-failed = 0
-for _ in range(conns):
-    try:
-        s = socket.create_connection((host, port), timeout=5.0)
-        socks.append(s)
-    except Exception:
-        failed += 1
-print(f"[soak] Opened {len(socks)}/{conns} connections (initial failures: {failed})", flush=True)
-end = time.time() + dur
-while time.time() < end:
-    alive = 0
-    for s in socks:
-        try:
-            s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-            alive += 1
-        except Exception:
-            pass
-    time.sleep(min(5.0, max(0.1, end - time.time())))
-for s in socks:
-    try:
-        s.close()
-    except Exception:
-        pass
-print(f"[soak] Completed {dur}s soak test.", flush=True)
-PY
-  local py_pid=$!
-  local elapsed=0
-  while kill -0 "$py_pid" 2>/dev/null; do
-    sleep 10
-    elapsed=$((elapsed + 10))
-    if kill -0 "$py_pid" 2>/dev/null; then
-      echo -e "${CYN}--- Snapshot @ ${elapsed}s ---${RST}"
-      snapshot_resources
-    fi
+  local unit_file unit_name
+  shopt -s nullglob
+  for unit_file in "${SYSTEMD_DIR}"/tm-*.service; do
+    unit_name="$(basename "$unit_file")"
+    [[ "$unit_name" == *"@.service" || "$unit_name" == "tm-iperf3.service" ]] && continue
+    systemctl enable --now "$unit_name"
   done
-  wait "$py_pid" || true
-  echo -e "${CYN}--- Final Tunnel Resource Snapshot ---${RST}"
-  snapshot_resources
-}
+  shopt -u nullglob
 
-benchmark_menu(){
-  echo
-  echo -e "${CYN}=== Benchmark, Multiplexing & Diagnostics ===${RST}"
-  echo '  1) Run iperf3 SERVER on 127.0.0.1:PORT (Abroad target)'
-  echo '  2) Run iperf3 CLIENT test (Single-stream / Multi-stream MUX / Reverse) + RAM/CPU delta'
-  echo '  3) TCP Connect Latency & Jitter probe (RTT min/avg/p95/max)'
-  echo '  4) Long-lived Connection Stability & Memory-Leak soak test'
-  echo '  5) Live RAM / CPU / FD / Socket snapshot of active tunnels'
-  read -r -p 'Choice: ' c
-  case "$c" in
-    1)
-      ensure_pkg iperf3 || return 1
-      read -r -p 'Local port to listen on (match forwarded port): ' p
-      valid_port "$p" || { err 'Invalid port.'; return 1; }
-      info "Starting iperf3 server on 127.0.0.1:${p} (Ctrl+C to stop)..."
-      iperf3 -s -B 127.0.0.1 -p "$p" || true
-      ;;
-    2)
-      ensure_pkg iperf3 || return 1
-      read -r -p 'Target host (Iran IP, or 127.0.0.1 if testing locally on Iran): ' h
-      read -r -p 'Target forwarded port: ' p
-      valid_port "$p" || { err 'Invalid port.'; return 1; }
-      read -r -p 'Parallel streams (-P, use 1 for single stream or 8+ to test MUX) [8]: ' streams
-      streams="${streams:-8}"
-      [[ "$streams" =~ ^[0-9]+$ ]] && ((streams >= 1 && streams <= 64)) || { err 'Invalid stream count.'; return 1; }
-      read -r -p 'Duration in seconds [15]: ' d; d="${d:-15}"
-      [[ "$d" =~ ^[0-9]+$ ]] && ((d >= 1 && d <= 300)) || { err 'Invalid duration.'; return 1; }
-      read -r -p 'Direction: 1) Upload (Client->Server)  2) Download (-R, Server->Client) [1]: ' dir_c
-      dir_c="${dir_c:-1}"
-      local extra=()
-      [[ "$dir_c" == 2 ]] && extra+=(-R)
-      echo -e "${CYN}--- Before Test: Tunnel Resources ---${RST}"
-      snapshot_resources
-      echo
-      iperf3 -c "$(normalize_host_raw "$h")" -p "$p" -P "$streams" -t "$d" "${extra[@]}" || true
-      echo
-      echo -e "${CYN}--- After Test: Tunnel Resources ---${RST}"
-      snapshot_resources
-      ;;
-    3) tcp_latency_probe ;;
-    4) stability_soak_test ;;
-    5) snapshot_resources ;;
-    *) warn 'Invalid choice.' ;;
-  esac
-}
-
-firewall_hint(){
-  echo
-  echo 'Firewall notes: ensure the control port (on the listener side) and all'
-  echo 'forwarded ports (always on Iran) are open in ufw/iptables and cloud panels.'
-}
-
-architecture_guide(){
-  cat <<'EOF'
-=== Topology ===
-  End User -> Iran Public IP:P -> [Tunnel] -> Abroad 127.0.0.1:P
-
-=== Direct vs Reverse ===
-  - Direct : Abroad connects IN to Iran's tunnel control port.
-  - Reverse: Iran connects OUT to Abroad's tunnel control port (while Iran
-             still listens publicly on the forwarded ports).
-
-=== Protocol Comparison Notes ===
-  1) GOST v3 (mtcp-yamux / mtcp-smux / tcp / ws / wss / mwss / quic / kcp):
-     - mtcp+yamux multiplexes all streams over one TCP socket; great for many
-       short connections, low RAM (~tens of MB), check multi-stream iperf3 (-P 8)
-       for head-of-line blocking vs GOST QUIC (no HoL blocking) or GOST raw TCP.
-  2) Brook (ws / server / wss / quic):
-     - Spins up one relay process per port (TCP+UDP). Very fast in native
-       'server' or 'ws' mode; toggle --withoutBrookProtocol to isolate
-       encryption CPU cost vs speed.
-  3) Wstunnel (wss vs ws) vs Raw TCP (option 10 or GOST tcp):
-     - Compare Wstunnel 'ws' vs Raw TCP to measure WebSocket framing cost,
-       and 'wss' vs 'ws' to measure TLS overhead vs DPI camouflage.
-  4) Ligolo-ng (L3 TUN 240.0.0.1 + socat):
-     - Uses gVisor userland TCP/IP stack over TLS. After agent joins, run
-       menu option 12 to configure persistent autobind in ligolo-ng.yaml.
-
-=== IPv4 + IPv6 Simultaneously ===
-  - Listeners bind to [::] whenever IPv6 is active, and net.ipv6.bindv6only=0
-    lets the SAME socket serve IPv4 and IPv6 clients simultaneously.
-  - To run an explicit IPv4 tunnel and IPv6 tunnel simultaneously on separate
-    ports, give each setup its own Profile name (e.g. 'gost-v4' and 'gost-v6').
+  cat > "$STATE_FILE" <<EOF
+ACTIVE=1
+ROLE=${ROLE}
+CORE=${CORE}
+PROTOCOL=${PROTOCOL}
+DIRECTION=${DIRECTION}
+IP_MODE=${IP_MODE}
+FWD_PORTS=${FWD_PORTS}
+UPDATED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 EOF
+  log_ok "Tunnel deployed successfully (${ROLE} | ${CORE}/${PROTOCOL} | ${DIRECTION} | ${IP_MODE})."
 }
 
-main_menu(){
+uninstall_all() {
+  local remove_bins="${1:-0}"
+  log_info "Stopping all Tunnel Manager services and cleaning network rules..."
+  stop_all_tunnels "$SYSTEMD_DIR" "$LIB_DIR"
+  rm -rf "$CONF_DIR" "$LIB_DIR" "$RUN_DIR"
+  rm -f "$SYSCTL_FILE"
+  sysctl --system >/dev/null 2>&1 || true
+
+  if [[ "$remove_bins" == "1" ]]; then
+    rm -f "${BIN_DIR}/brook" "${BIN_DIR}/ligolo-proxy" "${BIN_DIR}/ligolo-agent" "$SELF_BIN"
+    log_ok "Core binaries and CLI wrapper removed."
+  fi
+  log_ok "Complete uninstall finished cleanly."
+}
+
+auto_detect_ipv4() {
+  local ip=""
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+  if ! validate_ipv4 "$ip"; then
+    ip="$(curl -4fsS --connect-timeout 3 https://api.ipify.org 2>/dev/null || true)"
+  fi
+  validate_ipv4 "$ip" && echo "$ip" || true
+}
+
+auto_detect_ipv6() {
+  local ip=""
+  ip="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6 / && !/temporary/ {sub(/\/.*/,"",$2); print $2; exit}' || true)"
+  if ! validate_ipv6 "$ip"; then
+    ip="$(curl -6fsS --connect-timeout 3 https://api64.ipify.org 2>/dev/null || true)"
+  fi
+  validate_ipv6 "$ip" && normalize_ipv6 "$ip" || true
+}
+
+prompt_val() {
+  local prompt_text="$1" default_val="${2:-}" ans=""
+  if [[ -n "$default_val" ]]; then
+    read -r -p "${prompt_text} [${default_val}]: " ans
+    echo "${ans:-$default_val}"
+  else
+    read -r -p "${prompt_text}: " ans
+    echo "$ans"
+  fi
+}
+
+prompt_secret() {
+  local default_val="${1:-}" ans=""
+  if [[ -z "$default_val" ]]; then
+    default_val="$(openssl rand -hex 12 2>/dev/null || echo "tmsecret2026")"
+  fi
+  read -r -p "Brook Password / Secret [${default_val}]: " ans
+  echo "${ans:-$default_val}"
+}
+
+prompt_core_protocol_direction() {
+  echo ""
+  echo "Select Tunnel Core & Protocol:"
+  echo "  1) Brook      - Native (TCP+UDP, highest raw speed)     [Direct only]"
+  echo "  2) Brook      - WebSocket (ws://)                       [Direct only]"
+  echo "  3) Brook      - Secure WebSocket (wss:// TLS)           [Direct only]"
+  echo "  4) Brook      - QUIC (UDP multiplexed TLS)              [Direct only]"
+  echo "  5) Ligolo-ng  - TCP+TLS (TUN interface)                 [Direct or Reverse]"
+  echo "  6) Ligolo-ng  - WebSocket Secure (wss:// TUN)           [Reverse only]"
+  local ch=""
   while true; do
-    clear 2>/dev/null || true
-    echo -e "${CYN}=====================================================${RST}"
-    echo -e "${CYN}         IRAN TUNNEL MANAGER  |  Ubuntu 22/24+${RST}"
-    echo -e "${CYN}=====================================================${RST}"
-    echo '  1) Install / configure IRAN side (public port endpoint)'
-    echo '  2) Install / configure ABROAD side (127.0.0.1 target)'
-    echo '  3) Status, live RAM/CPU/FD usage & active ports'
-    echo '  4) View service logs'
-    echo '  5) Architecture & protocol comparison guide'
-    echo '  6) Uninstall a profile or ALL tunnels'
-    echo '  7) Start service(s)'
-    echo '  8) Stop service(s)'
-    echo '  9) Restart service(s)'
-    echo ' 10) Check / fix IPv6 dual-stack & test IPv4/IPv6 connectivity'
-    echo ' 11) Benchmark & Diagnostics (iperf3 mux, latency, soak, resources)'
-    echo ' 12) Ligolo-ng Auto-Bind & TUN Route helper (Iran Direct)'
-    echo '  0) Exit'
-    read -r -p 'Choice: ' choice
-    case "$choice" in
-      1) if setup_flow iran; then firewall_hint; fi; pause ;;
-      2) if setup_flow abroad; then firewall_hint; fi; pause ;;
-      3) status_all || true; pause ;;
-      4) show_logs || true; pause ;;
-      5) architecture_guide; pause ;;
-      6) uninstall_menu || true; pause ;;
-      7) service_action start || true; pause ;;
-      8) service_action stop || true; pause ;;
-      9) service_action restart || true; pause ;;
-      10) check_ipv6_dualstack || true; pause ;;
-      11) benchmark_menu || true; pause ;;
-      12) ligolo_autobind_helper || true; pause ;;
-      0) exit 0 ;;
-      *) warn 'Invalid choice.'; sleep 1 ;;
+    read -r -p "Choice [1-6]: " ch
+    case "$ch" in
+      1) CORE="brook"; PROTOCOL="brook-native"; DIRECTION="direct"; break ;;
+      2) CORE="brook"; PROTOCOL="brook-ws";     DIRECTION="direct"; break ;;
+      3) CORE="brook"; PROTOCOL="brook-wss";    DIRECTION="direct"; break ;;
+      4) CORE="brook"; PROTOCOL="brook-quic";   DIRECTION="direct"; break ;;
+      5)
+        CORE="ligolo"; PROTOCOL="ligolo-tls"
+        local dch=""
+        echo "  Direction for Ligolo-ng TLS:"
+        echo "    1) Reverse (Kharej agent connects -> Iran proxy listens) [Recommended]"
+        echo "    2) Direct  (Iran proxy connects  -> Kharej agent binds)"
+        read -r -p "  Direction [1-2, default 1]: " dch
+        if [[ "$dch" == "2" ]]; then DIRECTION="direct"; else DIRECTION="reverse"; fi
+        break
+        ;;
+      6) CORE="ligolo"; PROTOCOL="ligolo-wss";   DIRECTION="reverse"; break ;;
+      *) log_warn "Invalid choice. Enter 1-6." ;;
     esac
   done
 }
 
-require_root
-mkdir -p "$BASE" "$PROFILES_DIR" "$LOG_DIR"
-require_ubuntu
-ensure_tools
-main_menu
+prompt_ip_mode_and_endpoints() {
+  local role="$1"
+  echo ""
+  echo "Select Tunnel IP Transport Mode:"
+  echo "  1) IPv4 only"
+  echo "  2) IPv6 only"
+  echo "  3) Both IPv4 + IPv6 simultaneously (Dual-Stack)"
+  local im=""
+  while true; do
+    read -r -p "IP Mode [1-3, default 3]: " im
+    case "${im:-3}" in
+      1) IP_MODE="v4"; break ;;
+      2) IP_MODE="v6"; break ;;
+      3) IP_MODE="both"; break ;;
+      *) log_warn "Enter 1, 2, or 3." ;;
+    esac
+  done
+
+  if [[ "$IP_MODE" == "both" ]]; then
+    echo "Dual-Stack Ingress Policy on Iran:"
+    echo "  1) split      (IPv4 users -> v4 tunnel, IPv6 users -> v6 tunnel + failover)"
+    echo "  2) roundrobin (50/50 IPv4 balance across v4 & v6 tunnels + failover)"
+    local dp=""
+    read -r -p "Policy [1-2, default 1]: " dp
+    if [[ "$dp" == "2" ]]; then DUAL_STACK_POLICY="roundrobin"; else DUAL_STACK_POLICY="split"; fi
+  fi
+
+  local det_v4 det_v6
+  det_v4="$(auto_detect_ipv4)"
+  det_v6="$(auto_detect_ipv6)"
+
+  local ssh_ports_list
+  ssh_ports_list="$(detect_ssh_ports)"
+
+  if [[ "$IP_MODE" == "v4" || "$IP_MODE" == "both" ]]; then
+    if [[ "$role" == "iran" ]]; then
+      while true; do
+        IRAN_IPV4="$(prompt_val "This Iran Server IPv4" "${IRAN_IPV4:-$det_v4}")"
+        validate_ipv4 "$IRAN_IPV4" && break || log_warn "Invalid IPv4 address."
+      done
+      while true; do
+        KHAREJ_IPV4="$(prompt_val "Peer Kharej Server IPv4" "$KHAREJ_IPV4")"
+        validate_ipv4 "$KHAREJ_IPV4" && break || log_warn "Invalid IPv4 address."
+      done
+    else
+      while true; do
+        KHAREJ_IPV4="$(prompt_val "This Kharej Server IPv4" "${KHAREJ_IPV4:-$det_v4}")"
+        validate_ipv4 "$KHAREJ_IPV4" && break || log_warn "Invalid IPv4 address."
+      done
+      while true; do
+        IRAN_IPV4="$(prompt_val "Peer Iran Server IPv4" "$IRAN_IPV4")"
+        validate_ipv4 "$IRAN_IPV4" && break || log_warn "Invalid IPv4 address."
+      done
+    fi
+    while true; do
+      TUNNEL_PORT_V4="$(prompt_val "Tunnel Transport Port (IPv4)" "${TUNNEL_PORT_V4:-8443}")"
+      if [[ "$TUNNEL_PORT_V4" =~ ^[0-9]+$ ]] && (( 10#$TUNNEL_PORT_V4 >= 1 && 10#$TUNNEL_PORT_V4 <= 65535 )); then
+        TUNNEL_PORT_V4="$((10#$TUNNEL_PORT_V4))"
+        if validate_disjoint_ports "" "$TUNNEL_PORT_V4" "$ssh_ports_list"; then
+          break
+        fi
+      else
+        log_warn "Invalid port."
+      fi
+    done
+  fi
+
+  if [[ "$IP_MODE" == "v6" || "$IP_MODE" == "both" ]]; then
+    if [[ "$role" == "iran" ]]; then
+      while true; do
+        IRAN_IPV6="$(normalize_ipv6 "$(prompt_val "This Iran Server IPv6" "${IRAN_IPV6:-$det_v6}")")"
+        validate_ipv6 "$IRAN_IPV6" && break || log_warn "Invalid IPv6 address."
+      done
+      while true; do
+        KHAREJ_IPV6="$(normalize_ipv6 "$(prompt_val "Peer Kharej Server IPv6" "$KHAREJ_IPV6")")"
+        validate_ipv6 "$KHAREJ_IPV6" && break || log_warn "Invalid IPv6 address."
+      done
+    else
+      while true; do
+        KHAREJ_IPV6="$(normalize_ipv6 "$(prompt_val "This Kharej Server IPv6" "${KHAREJ_IPV6:-$det_v6}")")"
+        validate_ipv6 "$KHAREJ_IPV6" && break || log_warn "Invalid IPv6 address."
+      done
+      while true; do
+        IRAN_IPV6="$(normalize_ipv6 "$(prompt_val "Peer Iran Server IPv6" "$IRAN_IPV6")")"
+        validate_ipv6 "$IRAN_IPV6" && break || log_warn "Invalid IPv6 address."
+      done
+    fi
+    while true; do
+      local def_v6p="${TUNNEL_PORT_V6:-8444}"
+      if [[ "$IP_MODE" == "both" && "$def_v6p" == "$TUNNEL_PORT_V4" ]]; then
+        def_v6p=$(( (TUNNEL_PORT_V4 % 65000) + 1 ))
+      fi
+      TUNNEL_PORT_V6="$(prompt_val "Tunnel Transport Port (IPv6)" "$def_v6p")"
+      if [[ "$TUNNEL_PORT_V6" =~ ^[0-9]+$ ]] && (( 10#$TUNNEL_PORT_V6 >= 1 && 10#$TUNNEL_PORT_V6 <= 65535 )); then
+        TUNNEL_PORT_V6="$((10#$TUNNEL_PORT_V6))"
+        if [[ "$IP_MODE" == "both" && "$CORE" == "ligolo" && "$TUNNEL_PORT_V6" == "$TUNNEL_PORT_V4" ]]; then
+          log_warn "In Ligolo Dual-Stack mode, IPv4 and IPv6 tunnel ports must differ."
+          continue
+        fi
+        if validate_disjoint_ports "" "$TUNNEL_PORT_V6" "$ssh_ports_list"; then
+          break
+        fi
+      else
+        log_warn "Invalid port."
+      fi
+    done
+  fi
+}
+
+prompt_protocol_auth_options() {
+  local role="$1"
+  if [[ "$CORE" == "brook" ]]; then
+    BROOK_SECRET="$(prompt_secret "$BROOK_SECRET")"
+    if [[ "$PROTOCOL" == "brook-wss" || "$PROTOCOL" == "brook-quic" ]]; then
+      TLS_SNI="$(prompt_val "TLS SNI / Domain Hostname" "${TLS_SNI:-cdn.example.com}")"
+      while true; do
+        CERT_MODE="$(prompt_val "Certificate mode (selfsigned/custom/acme)" "${CERT_MODE:-selfsigned}")"
+        case "$CERT_MODE" in
+          selfsigned|custom|acme) break ;;
+          *) log_warn "Enter selfsigned, custom, or acme." ;;
+        esac
+      done
+      if [[ "$CERT_MODE" == "custom" ]]; then
+        while true; do
+          CUSTOM_CERT_PATH="$(prompt_val "Path to Cert / CA PEM" "$CUSTOM_CERT_PATH")"
+          [[ -r "$CUSTOM_CERT_PATH" ]] && break || log_warn "Readable file not found at ${CUSTOM_CERT_PATH}."
+        done
+        if [[ "$role" == "kharej" ]]; then
+          while true; do
+            CUSTOM_KEY_PATH="$(prompt_val "Path to Private Key PEM" "$CUSTOM_KEY_PATH")"
+            [[ -r "$CUSTOM_KEY_PATH" ]] && break || log_warn "Readable private key not found at ${CUSTOM_KEY_PATH}."
+          done
+        fi
+      fi
+    fi
+  else
+    # Ligolo-ng
+    if [[ "$DIRECTION" == "reverse" ]]; then
+      if [[ "$role" == "iran" ]]; then
+        ensure_tls_certs "$CERT_DIR" "$TLS_SNI" "ligolo"
+        LIGOLO_FINGERPRINT="$(get_cert_sha256 "${CERT_DIR}/ligolo.crt")"
+        log_info "Iran Ligolo TLS SHA-256 Fingerprint: ${LIGOLO_FINGERPRINT}"
+      else
+        while true; do
+          LIGOLO_FINGERPRINT="$(prompt_val "Iran TLS SHA-256 Fingerprint (leave empty for ${LIGOLO_IGNORE_FLAG})" "$LIGOLO_FINGERPRINT")"
+          LIGOLO_FINGERPRINT="$(tr -d ':[:space:]' <<< "$LIGOLO_FINGERPRINT" | tr '[:upper:]' '[:lower:]')"
+          if [[ -z "$LIGOLO_FINGERPRINT" || "$LIGOLO_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]; then
+            break
+          fi
+          log_warn "Fingerprint must be 64 hex characters (or empty)."
+        done
+      fi
+      if [[ "$PROTOCOL" == "ligolo-wss" && "$role" == "kharej" ]]; then
+        WS_HEADER="$(prompt_val "Optional custom WS header (e.g. Host: cdn.example.com)" "$WS_HEADER")"
+      fi
+    fi
+  fi
+}
+
+_save_and_deploy_atomic() {
+  local bak=""
+  if [[ -f "$CONFIG_FILE" ]]; then
+    bak="$(mktemp)"
+    cp -f "$CONFIG_FILE" "$bak"
+  fi
+  save_config "$CONFIG_FILE"
+  if ! deploy_tunnel; then
+    if [[ -n "$bak" ]]; then
+      cp -f "$bak" "$CONFIG_FILE"
+      rm -f "$bak"
+      load_config "$CONFIG_FILE"
+    fi
+    return 1
+  fi
+  [[ -n "$bak" ]] && rm -f "$bak"
+  return 0
+}
+
+show_pairing_summary() {
+  load_config "$CONFIG_FILE"
+  echo ""
+  echo "=================================================================="
+  echo "              TUNNEL PAIRING SUMMARY (COPY TO PEER)"
+  echo "=================================================================="
+  echo "  Role              : ${ROLE}"
+  echo "  Core / Protocol   : ${CORE} / ${PROTOCOL}"
+  echo "  Direction         : ${DIRECTION}"
+  echo "  IP Mode           : ${IP_MODE} (Policy: ${DUAL_STACK_POLICY})"
+  [[ -n "$IRAN_IPV4" ]]   && echo "  Iran IPv4         : ${IRAN_IPV4}"
+  [[ -n "$IRAN_IPV6" ]]   && echo "  Iran IPv6         : ${IRAN_IPV6}"
+  [[ -n "$KHAREJ_IPV4" ]] && echo "  Kharej IPv4       : ${KHAREJ_IPV4}"
+  [[ -n "$KHAREJ_IPV6" ]] && echo "  Kharej IPv6       : ${KHAREJ_IPV6}"
+  [[ "$IP_MODE" != "v6" ]] && echo "  Tunnel Port v4    : ${TUNNEL_PORT_V4}"
+  [[ "$IP_MODE" != "v4" ]] && echo "  Tunnel Port v6    : ${TUNNEL_PORT_V6}"
+  [[ "$CORE" == "brook" ]] && echo "  Brook Secret      : ${BROOK_SECRET}"
+  [[ "$CORE" == "brook" && ( "$PROTOCOL" == "brook-wss" || "$PROTOCOL" == "brook-quic" ) ]] && echo "  TLS SNI / Mode    : ${TLS_SNI} (${CERT_MODE})"
+  [[ "$CORE" == "ligolo" && -n "$LIGOLO_FINGERPRINT" ]] && echo "  Ligolo SHA-256 FP : ${LIGOLO_FINGERPRINT}"
+  [[ "$ROLE" == "iran" ]] && echo "  Forwarded Ports   : ${FWD_PORTS} (-> 127.0.0.1:P on Kharej)"
+  echo "=================================================================="
+}
+
+ensure_selected_core_installed() {
+  if [[ "$CORE" == "brook" && ! -x "${BIN_DIR}/brook" ]]; then
+    log_warn "Brook binary is not installed yet."
+    install_brook "$GITHUB_MIRROR"
+  elif [[ "$CORE" == "ligolo" && ( ! -x "${BIN_DIR}/ligolo-proxy" || ! -x "${BIN_DIR}/ligolo-agent" ) ]]; then
+    log_warn "Ligolo-ng binaries are not installed yet."
+    install_ligolo "$GITHUB_MIRROR"
+  fi
+}
+
+wizard_iran() {
+  load_config "$CONFIG_FILE"
+  ROLE="iran"
+  echo ""
+  log_info "Configuring this node as IRAN ENTRY SERVER (Port-Forwarding Bridge)"
+  prompt_core_protocol_direction
+  ensure_selected_core_installed
+  prompt_ip_mode_and_endpoints "iran"
+  prompt_protocol_auth_options "iran"
+
+  local ssh_ports tports
+  ssh_ports="$(detect_ssh_ports)"
+  if [[ "$IP_MODE" == "v4" ]]; then tports="$TUNNEL_PORT_V4"
+  elif [[ "$IP_MODE" == "v6" ]]; then tports="$TUNNEL_PORT_V6"
+  else tports="${TUNNEL_PORT_V4},${TUNNEL_PORT_V6}"; fi
+
+  while true; do
+    FWD_PORTS="$(prompt_val "Comma-separated ports to forward (e.g. 443,2053,8443)" "${FWD_PORTS:-443,2053}")"
+    if validate_disjoint_ports "$FWD_PORTS" "$tports" "$ssh_ports"; then
+      break
+    fi
+    log_warn "Ensure valid ports (1-65535), distinct from SSH (${ssh_ports}) and tunnel port(s) (${tports})."
+  done
+
+  _save_and_deploy_atomic || return 1
+  show_pairing_summary
+}
+
+wizard_kharej() {
+  load_config "$CONFIG_FILE"
+  ROLE="kharej"
+  echo ""
+  log_info "Configuring this node as KHAREJ EXIT SERVER / CLIENT"
+  prompt_core_protocol_direction
+  ensure_selected_core_installed
+  prompt_ip_mode_and_endpoints "kharej"
+  prompt_protocol_auth_options "kharej"
+
+  _save_and_deploy_atomic || return 1
+  show_pairing_summary
+}
+
+quick_switch_or_edit_ports() {
+  load_config "$CONFIG_FILE"
+  if [[ -z "$ROLE" ]]; then
+    log_err "No saved configuration found. Run Iran or Kharej setup first."
+    return 1
+  fi
+  echo ""
+  echo "Quick Modify (Saved Role: ${ROLE} | Current: ${CORE}/${PROTOCOL}/${DIRECTION}/${IP_MODE}):"
+  echo "  1) Switch Core / Protocol / Direction (reuses IPs & ports)"
+  echo "  2) Edit Comma-Separated Forwarded Ports (Iran)"
+  echo "  3) Switch IP Mode (v4 / v6 / both)"
+  echo "  0) Back"
+  local ch=""
+  read -r -p "Choice: " ch
+  case "$ch" in
+    1)
+      prompt_core_protocol_direction
+      ensure_selected_core_installed
+      prompt_protocol_auth_options "$ROLE"
+      _save_and_deploy_atomic || return 1
+      show_pairing_summary
+      ;;
+    2)
+      if [[ "$ROLE" != "iran" ]]; then
+        log_warn "Forwarded ports are configured on the Iran server."
+        return 0
+      fi
+      local ssh_ports tports
+      ssh_ports="$(detect_ssh_ports)"
+      if [[ "$IP_MODE" == "v4" ]]; then tports="$TUNNEL_PORT_V4"
+      elif [[ "$IP_MODE" == "v6" ]]; then tports="$TUNNEL_PORT_V6"
+      else tports="${TUNNEL_PORT_V4},${TUNNEL_PORT_V6}"; fi
+      while true; do
+        FWD_PORTS="$(prompt_val "Comma-separated ports to forward" "$FWD_PORTS")"
+        validate_disjoint_ports "$FWD_PORTS" "$tports" "$ssh_ports" && break
+      done
+      _save_and_deploy_atomic || return 1
+      ;;
+    3)
+      prompt_ip_mode_and_endpoints "$ROLE"
+      _save_and_deploy_atomic || return 1
+      show_pairing_summary
+      ;;
+    0|"") return 0 ;;
+  esac
+}
+
+show_status() {
+  load_config "$CONFIG_FILE"
+  echo ""
+  echo "==================== TUNNEL MANAGER STATUS ===================="
+  echo "Binaries:"
+  if [[ -x "${BIN_DIR}/brook" ]]; then
+    echo "  brook       : installed ($("${BIN_DIR}/brook" -v 2>&1 | head -n1 || true))"
+  else
+    echo "  brook       : NOT installed"
+  fi
+  if [[ -x "${BIN_DIR}/ligolo-proxy" && -x "${BIN_DIR}/ligolo-agent" ]]; then
+    echo "  ligolo-ng   : installed (proxy + agent)"
+  else
+    echo "  ligolo-ng   : NOT installed"
+  fi
+
+  echo ""
+  echo "Active Profile:"
+  if [[ -f "$STATE_FILE" ]]; then
+    cat "$STATE_FILE"
+  else
+    echo "  No active deployment recorded."
+  fi
+
+  echo ""
+  echo "Systemd Units (tm-*):"
+  systemctl list-units 'tm-*' --all --no-pager 2>/dev/null || true
+
+  if [[ -d "$RUN_DIR" ]]; then
+    local sf
+    shopt -s nullglob
+    for sf in "${RUN_DIR}"/ligolo-*.status; do
+      echo ""
+      echo "Ligolo Session (${sf}):"
+      cat "$sf"
+    done
+    shopt -u nullglob
+  fi
+
+  echo ""
+  echo "TUN Interfaces & Policy Rules:"
+  ip -brief addr show dev ligolo 2>/dev/null || true
+  ip -brief addr show dev ligolo4 2>/dev/null || true
+  ip -brief addr show dev ligolo6 2>/dev/null || true
+  ip rule show | grep -E '1040:|1060:' || echo "  (no policy rules active)"
+  ip route show table 104 2>/dev/null || true
+  ip route show table 106 2>/dev/null || true
+
+  echo ""
+  echo "Listening Tunnel / Forwarded Sockets:"
+  ss -tulnp 2>/dev/null | grep -E 'brook|ligolo|socat|iperf3' || echo "  (none listening)"
+
+  echo ""
+  echo "Firewall Counters (TM_*):"
+  iptables -L TM_INPUT -v -n 2>/dev/null || true
+  iptables -L TM_FORWARD -v -n 2>/dev/null || true
+  iptables -t nat -L TM_PREROUTING -v -n 2>/dev/null || true
+  iptables -t mangle -L TM_MANGLE -v -n 2>/dev/null || true
+  if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -L TM_INPUT -v -n 2>/dev/null || true
+    ip6tables -L TM_FORWARD -v -n 2>/dev/null || true
+  fi
+
+  echo ""
+  echo "Recent Logs (journalctl -u 'tm-*'):"
+  journalctl -u 'tm-*' -n 15 --no-pager 2>/dev/null || true
+  echo "==============================================================="
+}
+
+run_benchmark() {
+  load_config "$CONFIG_FILE"
+  echo ""
+  echo "==================== TUNNEL BENCHMARK ===================="
+  if [[ -z "$ROLE" ]]; then
+    log_err "Configure a tunnel first before running benchmarks."
+    return 1
+  fi
+
+  local endpoints=()
+  if [[ "$ROLE" == "iran" ]]; then
+    [[ "$IP_MODE" != "v6" && -n "$KHAREJ_IPV4" ]] && endpoints+=("${KHAREJ_IPV4}:${TUNNEL_PORT_V4}")
+    [[ "$IP_MODE" != "v4" && -n "$KHAREJ_IPV6" ]] && endpoints+=("$(format_host_port "$KHAREJ_IPV6" "$TUNNEL_PORT_V6")")
+  else
+    [[ "$IP_MODE" != "v6" && -n "$IRAN_IPV4" ]] && endpoints+=("${IRAN_IPV4}:${TUNNEL_PORT_V4}")
+    [[ "$IP_MODE" != "v4" && -n "$IRAN_IPV6" ]] && endpoints+=("$(format_host_port "$IRAN_IPV6" "$TUNNEL_PORT_V6")")
+  fi
+
+  echo "[1] Tunnel Endpoint RTT / TCP Handshake Probe:"
+  local ep
+  for ep in "${endpoints[@]}"; do
+    python3 - "$ep" <<'PYPROBE'
+import socket, sys, time
+ep = sys.argv[1]
+if ep.startswith("["):
+    host, port = ep[1:].split("]:", 1)
+    fam = socket.AF_INET6
+else:
+    host, port = ep.rsplit(":", 1)
+    fam = socket.AF_INET
+port = int(port)
+times = []
+for _ in range(3):
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    s.settimeout(3)
+    t0 = time.perf_counter()
+    try:
+        s.connect((host, port))
+        times.append((time.perf_counter() - t0) * 1000.0)
+    except Exception as e:
+        print(f"  {ep}: probe note ({e})")
+        break
+    finally:
+        s.close()
+if times:
+    print(f"  {ep}: TCP connect avg={sum(times)/len(times):.2f}ms (min={min(times):.2f}ms)")
+PYPROBE
+  done
+
+  if [[ "$ROLE" == "iran" && -n "$FWD_PORTS" ]]; then
+    echo ""
+    echo "[2] Local Forwarded Port Check:"
+    local p_list p
+    p_list="$(parse_ports "$FWD_PORTS")"
+    for p in $p_list; do
+      if ss -tuln | grep -qE ":${p}([[:space:]]|$)" || iptables -t nat -L TM_PREROUTING -n 2>/dev/null | grep -qE "dpt:${p}([[:space:]]|$)"; then
+        echo "  Port ${p}: READY"
+      else
+        echo "  Port ${p}: NOT DETECTED"
+      fi
+    done
+  fi
+
+  echo ""
+  echo "[3] Optional iperf3 Throughput Benchmark:"
+  local run_ipf=""
+  read -r -p "Run iperf3 bandwidth test? [y/N]: " run_ipf
+  if [[ "${run_ipf,,}" == "y" ]]; then
+    if ! command -v iperf3 >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iperf3
+    fi
+    local test_port
+    while true; do
+      test_port="$(prompt_val "Forwarded port used for iperf3 (e.g. 5201)" "5201")"
+      if [[ "$test_port" =~ ^[0-9]+$ ]] && (( 10#$test_port >= 1 && 10#$test_port <= 65535 )); then
+        test_port="$((10#$test_port))"
+        break
+      fi
+      log_warn "Invalid port."
+    done
+
+    if [[ "$ROLE" == "kharej" ]]; then
+      cleanup_iperf_srv() {
+        systemctl stop tm-iperf3.service >/dev/null 2>&1 || true
+        rm -f "${SYSTEMD_DIR}/tm-iperf3.service"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+      }
+      trap cleanup_iperf_srv INT TERM RETURN
+      cat > "${SYSTEMD_DIR}/tm-iperf3.service" <<EOF
+[Unit]
+Description=Tunnel Manager Temporary iperf3 Benchmark Target
+[Service]
+ExecStart=/usr/bin/iperf3 -s -B 127.0.0.1 -p ${test_port}
+EOF
+      chmod 644 "${SYSTEMD_DIR}/tm-iperf3.service"
+      systemctl daemon-reload
+      systemctl restart tm-iperf3.service
+      log_ok "iperf3 server listening on Kharej 127.0.0.1:${test_port}. Run benchmark on Iran, then press Enter to stop."
+      read -r -p "Press Enter to stop tm-iperf3.service..." _
+      cleanup_iperf_srv
+      trap - INT TERM RETURN
+    else
+      if [[ "$CORE" == "ligolo" && "$IP_MODE" == "both" ]]; then
+        for stack_pair in "v4:104:43001" "v6:106:43002"; do
+          local st mark lport fwd_pid=""
+          IFS=':' read -r st mark lport <<< "$stack_pair"
+          log_info "Testing Ligolo ${st} tunnel (fwmark ${mark}) throughput -> 240.0.0.1:${test_port}..."
+          python3 - "$lport" "240.0.0.1" "$test_port" "$mark" <<'PYMARKFWD' &
+import socket, sys, threading
+lport, dst, dport, mark = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", lport))
+srv.listen(16)
+srv.settimeout(25)
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d: break
+            b.sendall(d)
+    except Exception:
+        pass
+    finally:
+        for x in (a, b):
+            try: x.close()
+            except Exception: pass
+try:
+    while True:
+        c, _ = srv.accept()
+        u = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        u.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+        u.connect((dst, dport))
+        threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+        threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+except Exception:
+    pass
+PYMARKFWD
+          fwd_pid=$!
+          sleep 0.5
+          iperf3 -c 127.0.0.1 -p "$lport" -P 4 -t 10 || log_warn "Ligolo ${st} iperf3 failed."
+          kill "$fwd_pid" >/dev/null 2>&1 || true
+          wait "$fwd_pid" >/dev/null 2>&1 || true
+        done
+      elif [[ "$CORE" == "ligolo" ]]; then
+        log_info "Testing Ligolo-ng tunnel throughput -> 240.0.0.1:${test_port} (ensure Kharej iperf3 target is running)..."
+        iperf3 -c 240.0.0.1 -p "$test_port" -P 4 -t 10 || log_warn "iperf3 failed — verify Ligolo session & Kharej iperf3 target."
+      elif [[ "$CORE" == "brook" && "$IP_MODE" == "both" ]]; then
+        local ports_str idx=0 p found_idx=""
+        ports_str="$(parse_ports "$FWD_PORTS" 2>/dev/null || true)"
+        for p in $ports_str; do
+          if [[ "$p" == "$test_port" ]]; then
+            found_idx="$idx"
+            break
+          fi
+          idx=$((idx + 1))
+        done
+        if [[ -z "$found_idx" ]]; then
+          log_warn "Port ${test_port} is not in FWD_PORTS (${FWD_PORTS}). Add it via Quick Edit Ports first."
+        else
+          log_info "Testing Brook IPv4 tunnel throughput via relay loopback 127.0.0.1:$((41000 + found_idx))..."
+          iperf3 -c 127.0.0.1 -p "$((41000 + found_idx))" -P 4 -t 10 || true
+          log_info "Testing Brook IPv6 tunnel throughput via relay loopback 127.0.0.1:$((42000 + found_idx))..."
+          iperf3 -c 127.0.0.1 -p "$((42000 + found_idx))" -P 4 -t 10 || true
+        fi
+      else
+        log_info "Testing Brook tunnel throughput -> 127.0.0.1:${test_port}..."
+        iperf3 -c 127.0.0.1 -p "$test_port" -P 4 -t 10 || log_warn "iperf3 failed — verify Kharej iperf3 target & port ${test_port} forwarding."
+      fi
+    fi
+  fi
+}
+
+install_self() {
+  local src
+  src="$(readlink -f "${BASH_SOURCE[0]}")"
+  if [[ "$src" != "$SELF_BIN" ]]; then
+    mkdir -p "$(dirname "$SELF_BIN")"
+    cp -f "$src" "$SELF_BIN"
+    chmod 755 "$SELF_BIN"
+    log_ok "Installed CLI shortcut: you can now run 'tunnel-mgr' from anywhere."
+  fi
+}
+
+main_menu() {
+  require_root
+  load_config "$CONFIG_FILE"
+  install_self
+
+  while true; do
+    echo ""
+    echo -e "${BOLD}${CYAN}=== Iran-Kharej Tunnel Manager v${TM_VERSION} (Brook + Ligolo-ng) ===${NC}"
+    if [[ -n "$ROLE" ]]; then
+      echo -e "Current Profile: ${GREEN}${ROLE}${NC} | ${CORE}/${PROTOCOL} | ${DIRECTION} | ${IP_MODE} | Ports: ${FWD_PORTS:-none}"
+    fi
+    echo "  1) Install / Update Cores (Brook & Ligolo-ng)"
+    echo "  2) Setup / Deploy on IRAN Server (Entry + Port-Forward)"
+    echo "  3) Setup / Deploy on KHAREJ Server / Client (Exit)"
+    echo "  4) Quick Switch Protocol / Edit Ports / Change IP Mode"
+    echo "  5) Status & Diagnostics"
+    echo "  6) Speed & Tunnel Benchmark"
+    echo "  7) Restart / Stop All Tunnels"
+    echo "  8) Uninstall Everything (Clean Wipe)"
+    echo "  0) Exit"
+    local choice=""
+    read -r -p "Select option: " choice
+    case "$choice" in
+      1)
+        GITHUB_MIRROR="$(prompt_val "Optional GitHub Mirror prefix (Enter for direct)" "$GITHUB_MIRROR")"
+        if ensure_dependencies && install_brook "$GITHUB_MIRROR" && install_ligolo "$GITHUB_MIRROR"; then
+          save_config "$CONFIG_FILE"
+        else
+          log_err "Core install/update failed."
+        fi
+        ;;
+      2) wizard_iran || log_err "Iran setup failed." ;;
+      3) wizard_kharej || log_err "Kharej setup failed." ;;
+      4) quick_switch_or_edit_ports || log_err "Quick switch failed." ;;
+      5) show_status || true ;;
+      6) run_benchmark || log_err "Benchmark failed." ;;
+      7)
+        local act=""
+        read -r -p "1) Restart active tunnel   2) Stop all tunnels: " act
+        if [[ "$act" == "1" ]]; then
+          deploy_tunnel || log_err "Restart failed."
+        elif [[ "$act" == "2" ]]; then
+          stop_all_tunnels "$SYSTEMD_DIR" "$LIB_DIR"
+          log_ok "All tunnel services and rules stopped."
+        fi
+        ;;
+      8)
+        local confirm="" rm_bins="0"
+        read -r -p "Type YES to stop services, flush rules/TUNs, and remove configs: " confirm
+        if [[ "$confirm" == "YES" ]]; then
+          local ans_b=""
+          read -r -p "Also remove Brook & Ligolo binaries? [y/N]: " ans_b
+          [[ "${ans_b,,}" == "y" ]] && rm_bins="1"
+          uninstall_all "$rm_bins"
+          exit 0
+        fi
+        ;;
+      0) exit 0 ;;
+      *) log_warn "Invalid selection." ;;
+    esac
+  done
+}
+
+cli_entry() {
+  case "${1:-}" in
+    --help|-h)
+      cat <<'HELP'
+Usage: tunnel-mgr [OPTION]
+  (no args)                      Launch interactive menu (root required)
+  --status                       Show active tunnel status and logs
+  --apply                        Re-apply saved config.env and restart services
+  --uninstall [0|1]              Stop services & remove rules/configs (1 = also remove binaries)
+  --install-self                 Install shortcut to /usr/local/sbin/tunnel-mgr
+  --test-ports <fwd> <tunnel>    Validate comma-separated port list against tunnel/SSH ports
+  --help                         Show this help
+HELP
+      return 0
+      ;;
+    --test-ports)
+      local ssh_ports
+      ssh_ports="$(detect_ssh_ports)"
+      validate_disjoint_ports "${2:-}" "${3:-}" "$ssh_ports"
+      return $?
+      ;;
+    --install-self)
+      require_root
+      install_self
+      ;;
+    --status)
+      require_root
+      show_status
+      ;;
+    --apply)
+      require_root
+      deploy_tunnel
+      ;;
+    --uninstall)
+      require_root
+      uninstall_all "${2:-0}"
+      ;;
+    "")
+      main_menu
+      ;;
+    *)
+      log_err "Unknown option: $1"
+      return 1
+      ;;
+  esac
+}
+
+if [[ "${TUNNEL_MGR_LIB_ONLY:-0}" != "1" ]]; then
+  cli_entry "$@"
+fi
+
