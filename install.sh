@@ -424,24 +424,54 @@ fw_cleanup() {
 # ------------------------------------------------------------------------------
 # GitHub Release Binary Fetcher
 # ------------------------------------------------------------------------------
+
+# Anonymous calls to api.github.com are capped at 60 requests/hour per source
+# IP. A single install can easily make several such calls, and that budget is
+# shared by every visitor behind the same NAT/VPS-provider egress IP, so it is
+# exhausted far too easily — this was the main reason binaries failed to
+# download. The public release-page HTML has no such limit, so every GitHub
+# lookup in this script resolves the latest tag and lists its assets that way
+# instead of touching the API.
+github_latest_tag() {
+    local repo="$1"
+    local final_url
+    final_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" 2>/dev/null || true)"
+    [[ "${final_url}" == *"/releases/tag/"* ]] || return 1
+    printf "%s" "${final_url##*/releases/tag/}"
+}
+
+github_list_assets() {
+    local repo="$1"
+    local tag="$2"
+    local out_file="$3"
+    curl -fsSL -o "${out_file}" "https://github.com/${repo}/releases/expanded_assets/${tag}" 2>/dev/null \
+        && [[ -s "${out_file}" ]]
+}
+
 github_pick_asset_url() {
     local repo="$1"
     local prefer_regex="$2"
     local exclude_regex="${3:-dbgsym|sha256|checksums|\.sig$|\.asc$|\.sbom|\.pem$|\.txt$|\.md$|darwin|macos|windows|win32|win64|freebsd|openbsd|android|ios|armv6|armv7|arm32|mips|ppc64|s390x|riscv|386|i686|i386}"
-    local api_url="https://api.github.com/repos/${repo}/releases/latest"
-    local json_file
-    json_file="$(mktemp "${TMP_DIR}/ghrel.XXXXXX.json")"
-    if ! curl -fsSL -H "Accept: application/vnd.github+json" -o "${json_file}" "${api_url}" 2>/dev/null || [[ ! -s "${json_file}" ]]; then
-        rm -f "${json_file}"
+    local tag
+    tag="$(github_latest_tag "${repo}")" || return 1
+    [[ -n "${tag}" ]] || return 1
+    local html_file
+    html_file="$(mktemp "${TMP_DIR}/ghrel.XXXXXX.html")"
+    if ! github_list_assets "${repo}" "${tag}" "${html_file}"; then
+        rm -f "${html_file}"
         return 1
     fi
-    python3 - "${json_file}" "${ARCH_GO}" "${ARCH_RUST}" "${prefer_regex}" "${exclude_regex}" <<'PY'
-import sys, json, re
+    python3 - "${html_file}" "${repo}" "${tag}" "${ARCH_GO}" "${ARCH_RUST}" "${prefer_regex}" "${exclude_regex}" <<'PY'
+import sys, re
 
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    data = json.load(f)
-arch_go, arch_rust, prefer_re, exclude_re = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-assets = data.get("assets", [])
+with open(sys.argv[1], "r", encoding="utf-8", errors="ignore") as f:
+    html = f.read()
+repo, tag, arch_go, arch_rust, prefer_re, exclude_re = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
+
+# Asset download links in the release page look like
+# /OWNER/REPO/releases/download/TAG/<filename>
+pattern = re.escape(f"/{repo}/releases/download/{tag}/") + r"([^\"'<>\s]+)"
+names = sorted(set(re.findall(pattern, html)))
 
 arch_tokens = [arch_rust, arch_go]
 if arch_go == "amd64":
@@ -450,9 +480,7 @@ elif arch_go == "arm64":
     arch_tokens += ["armv8"]
 
 candidates = []
-for a in assets:
-    name = a.get("name", "")
-    url = a.get("browser_download_url", "")
+for name in names:
     low = name.lower()
     if exclude_re and re.search(exclude_re, low):
         continue
@@ -476,6 +504,7 @@ for a in assets:
     # Avoid amd64v3 on generic old CPUs unless nothing else exists
     if "amd64v3" in low or "v3" in low or "avx" in low:
         score -= 15
+    url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
     candidates.append((score, name, url))
 
 if not candidates:
@@ -719,49 +748,60 @@ PY
     if ! command -v apt-get >/dev/null 2>&1; then
         die "Automated Mimic installation supports Debian/Ubuntu (.deb) systems."
     fi
-    local api_url="https://api.github.com/repos/${REPO_MIMIC}/releases/latest"
-    local json_file
-    json_file="$(mktemp "${TMP_DIR}/mimicrel.XXXXXX.json")"
-    curl -fsSL -H "Accept: application/vnd.github+json" -o "${json_file}" "${api_url}" 2>/dev/null || \
-        die "Failed to fetch Mimic release metadata from GitHub."
-    [[ -s "${json_file}" ]] || die "GitHub returned an empty response for Mimic releases."
+
+    local codename=""
+    if [[ -f /etc/os-release ]]; then
+        codename="$(. /etc/os-release; printf "%s" "${VERSION_CODENAME:-}")"
+    fi
+    case "${codename}" in
+        bookworm|trixie|noble) : ;;
+        *)
+            warn "Mimic's upstream only publishes prebuilt .deb packages for Debian 12 (bookworm), Debian 13 (trixie) and Ubuntu 24.04 (noble)."
+            warn "This system reports codename '${codename:-unknown}', so the closest available package will be tried, but it may fail to install or to satisfy its DKMS build dependencies on this distro/kernel."
+            ;;
+    esac
+
+    local tag
+    tag="$(github_latest_tag "${REPO_MIMIC}")" || die "Failed to resolve the latest Mimic release tag from GitHub."
+    local html_file
+    html_file="$(mktemp "${TMP_DIR}/mimicrel.XXXXXX.html")"
+    github_list_assets "${REPO_MIMIC}" "${tag}" "${html_file}" || \
+        die "Failed to fetch the Mimic release asset listing from GitHub."
 
     local deb_dir="${TMP_DIR}/mimic_debs"
     mkdir -p "${deb_dir}"
     local urls
-    urls="$(python3 - "${json_file}" "${ARCH_DEB}" <<'PY'
-import sys, json, os
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    data = json.load(f)
-arch = sys.argv[2]
-codename = ""
-if os.path.exists("/etc/os-release"):
-    with open("/etc/os-release") as f:
-        for line in f:
-            if line.startswith("VERSION_CODENAME="):
-                codename = line.strip().split("=", 1)[1].strip('"').lower()
-selected = []
-for a in data.get("assets", []):
-    name = a.get("name", "").lower()
-    if not name.endswith(".deb"):
-        continue
-    if "dbgsym" in name:
-        continue
-    if (f"_{arch}." in name or "_all." in name):
-        if codename and (codename in name or "all." in name or not any(c in name for c in ("bookworm","trixie","noble","jammy","plucky"))):
-            selected.append((a["name"], a["browser_download_url"]))
-if not selected:
-    for a in data.get("assets", []):
-        name = a.get("name", "").lower()
-        if name.endswith(".deb") and "dbgsym" not in name and (f"_{arch}." in name or "_all." in name):
-            selected.append((a["name"], a["browser_download_url"]))
-# Pick mimic + mimic-dkms prefer matching codename
-mimic_pkg = [x for x in selected if x[0].lower().startswith("mimic_")]
-dkms_pkg  = [x for x in selected if x[0].lower().startswith("mimic-dkms_")]
+    urls="$(python3 - "${html_file}" "${REPO_MIMIC}" "${tag}" "${ARCH_DEB}" "${codename}" <<'PY'
+import sys, re
+
+with open(sys.argv[1], "r", encoding="utf-8", errors="ignore") as f:
+    html = f.read()
+repo, tag, arch, codename = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5].lower()
+
+pattern = re.escape(f"/{repo}/releases/download/{tag}/") + r"([^\"'<>\s]+)"
+names = sorted(set(re.findall(pattern, html)))
+
+def is_candidate(name):
+    low = name.lower()
+    if not low.endswith(".deb"):
+        return False
+    if "dbgsym" in low:
+        return False
+    return (f"_{arch}." in low) or ("_all." in low)
+
+selected = [n for n in names if is_candidate(n)]
+if codename:
+    matching = [n for n in selected if codename in n.lower()]
+    if matching:
+        selected = matching
+
+mimic_pkg = [n for n in selected if n.lower().startswith("mimic_")]
+dkms_pkg = [n for n in selected if n.lower().startswith("mimic-dkms_")]
+base = f"https://github.com/{repo}/releases/download/{tag}/"
 if mimic_pkg:
-    print(mimic_pkg[0][1])
+    print(base + mimic_pkg[0])
 if dkms_pkg:
-    print(dkms_pkg[0][1])
+    print(base + dkms_pkg[0])
 PY
 )"
     [[ -n "${urls}" ]] || die "No matching .deb package found for Mimic (${ARCH_DEB})."
@@ -1201,35 +1241,34 @@ setup_hawse() {
     fi
     save_state_kv "SUB_PROTO" "${transport}"
 
+    # 'hawse keygen --out FILE' writes/reuses the private key at FILE and prints
+    # its public key (ed25519:...) to stdout — there is no separate FILE.pub.
+    # Capturing that stdout (instead of discarding it) is the only way to learn
+    # this node's own public key, which the admin must paste on the peer node.
     local key_file="${CFG_DIR}/hawse.key"
-    if [[ ! -f "${key_file}" ]]; then
-        "${BIN_DIR}/hawse" keygen --out "${key_file}" >/dev/null 2>&1 || \
-            warn "keygen did not produce expected output; check 'hawse --help' if using a newer release."
-        chmod 600 "${key_file}"
-    fi
     local my_pub=""
-    if [[ -f "${key_file}.pub" ]]; then
-        my_pub="$(tr -d '[:space:]' < "${key_file}.pub")"
-    fi
+    my_pub="$("${BIN_DIR}/hawse" keygen --out "${key_file}" 2>&1 | grep -oE 'ed25519:[A-Za-z0-9_-]+' | tail -n1 || true)"
+    chmod 600 "${key_file}" 2>/dev/null || true
+    [[ -n "${my_pub}" ]] || warn "Could not read this node's public key from 'hawse keygen' output; run '${BIN_DIR}/hawse keygen --out ${key_file}' manually to see it."
 
     if [[ "${ROLE}" == "iran" ]]; then
         local client_pub
-        client_pub="$(prompt_default "Foreign client Ed25519 public key (public_key)" "")"
-        [[ -n "${client_pub}" ]] || warn "Left empty for now; update it later in ${CFG_DIR}/hawse-server.toml."
+        client_pub="$(prompt_default "Foreign client public key (e.g. ed25519:xxxx, shown on the kharej node)" "")"
+        [[ -n "${client_pub}" ]] || warn "Left empty for now; update it later in ${CFG_DIR}/hawse-server.toml under [clients.kharej]."
         {
-            printf 'bind = "0.0.0.0:%s"\n' "${TUNNEL_PORT}"
-            printf 'private_key = "%s"\n\n' "${key_file}"
+            printf 'listen = "0.0.0.0:%s"\n' "${TUNNEL_PORT}"
+            printf 'key = "%s"\n\n' "${key_file}"
             printf '[clients.kharej]\n'
-            printf 'public_key = "%s"\n' "${client_pub}"
+            printf 'key = "%s"\n' "${client_pub}"
             printf 'ports = [\n'
             local p
             IFS=',' read -r -a plist <<< "${PORTS_CSV}"
             for p in "${plist[@]}"; do
                 if [[ "${PROTO}" == "tcp" || "${PROTO}" == "both" ]]; then
-                    printf '    { port = %s, local = "%s:%s", protocol = "tcp" },\n' "${p}" "${TARGET_IP}" "${p}"
+                    printf '    "%s",\n' "${p}"
                 fi
                 if [[ "${PROTO}" == "udp" || "${PROTO}" == "both" ]]; then
-                    printf '    { port = %s, local = "%s:%s", protocol = "udp" },\n' "${p}" "${TARGET_IP}" "${p}"
+                    printf '    "%s/udp",\n' "${p}"
                 fi
             done
             printf ']\n'
@@ -1238,20 +1277,37 @@ setup_hawse() {
         "${BIN_DIR}/hawse" check --config "${CFG_DIR}/hawse-server.toml" || \
             warn "Note: hawse check reported a warning; run '${BIN_DIR}/hawse server --help' to verify schema."
         write_unit "nexustunnel-hawse" "NexusTunnel Hawse QUIC Reverse Server" "${BIN_DIR}/hawse server --config ${CFG_DIR}/hawse-server.toml"
+        # Hawse's server always listens for both the QUIC and the TCP-fallback
+        # transport on the same tunnel port regardless of the client's
+        # preference, so both must be open here.
         fw_open_port "${TUNNEL_PORT}" "udp"
-        [[ "${transport}" == "tcp" ]] && fw_open_port "${TUNNEL_PORT}" "tcp"
+        fw_open_port "${TUNNEL_PORT}" "tcp"
         open_forwarded_ports_fw "${PORTS_CSV}" "${PROTO}"
     else
         local server_pub
-        server_pub="$(prompt_default "Iran server Ed25519 public key (server_key)" "")"
-        cat > "${CFG_DIR}/hawse-client.toml" <<EOF
-server = "$(format_host_port "${PEER_IP}" "${TUNNEL_PORT}")"
-server_key = "${server_pub}"
-private_key = "${key_file}"
-
-[transport]
-prefer = "${transport}"
-EOF
+        server_pub="$(prompt_default "Iran server public key (e.g. ed25519:xxxx, shown on the iran node)" "")"
+        {
+            printf 'server = "%s"\n' "$(format_host_port "${PEER_IP}" "${TUNNEL_PORT}")"
+            printf 'server_key = "%s"\n' "${server_pub}"
+            printf 'key = "%s"\n\n' "${key_file}"
+            printf '[transport]\n'
+            printf 'prefer = "%s"\n\n' "${transport}"
+            # The destination address for each forwarded port lives in the
+            # CLIENT config, under [expose.*] — Hawse's server only knows
+            # which ports it may grant to a client, not where they go.
+            local p
+            IFS=',' read -r -a plist <<< "${PORTS_CSV}"
+            for p in "${plist[@]}"; do
+                if [[ "${PROTO}" == "tcp" || "${PROTO}" == "both" ]]; then
+                    printf '[expose.p%s-tcp]\nlocal = "%s"\nport = "%s"\n\n' \
+                        "${p}" "$(format_host_port "${TARGET_IP}" "${p}")" "${p}"
+                fi
+                if [[ "${PROTO}" == "udp" || "${PROTO}" == "both" ]]; then
+                    printf '[expose.p%s-udp]\nlocal = "%s"\nport = "%s/udp"\n\n' \
+                        "${p}" "$(format_host_port "${TARGET_IP}" "${p}")" "${p}"
+                fi
+            done
+        } > "${CFG_DIR}/hawse-client.toml"
         chmod 600 "${CFG_DIR}/hawse-client.toml"
         "${BIN_DIR}/hawse" check --config "${CFG_DIR}/hawse-client.toml" || \
             warn "Note: hawse check reported a warning; run '${BIN_DIR}/hawse client --help' to verify schema."
@@ -1659,6 +1715,8 @@ setup_socks_bridge_for_core() {
 }
 
 setup_trusttunnel() {
+    warn "TrustTunnel's CLI client is a full system VPN (it can touch routing and DNS), not just a plain SOCKS bridge."
+    warn "This script disables its kill switch below so a dropped tunnel cannot lock you out over SSH, but keep a console/recovery access method handy the first time you bring this core up."
     local user pass sni
     user="$(prompt_default "TrustTunnel username" "nexus")"
     pass="$(prompt_default "TrustTunnel shared password (Enter = auto-generate)" "$(gen_alnum_secret)")"
@@ -1730,14 +1788,17 @@ EOF
         local peer_hp
         peer_hp="$(format_host_port "${PEER_IP}" "${TUNNEL_PORT}")"
         cat > "${tt_dir}/trusttunnel_client.toml" <<EOF
+vpn_mode = "general"
+killswitch_enabled = false
+
 [endpoint]
 hostname = "${sni}"
 addresses = ["${peer_hp}"]
 username = "${user}"
 password = "${pass}"
 skip_verification = true
+upstream_protocol = "http2"
 
-[listener]
 [listener.socks]
 address = "127.0.0.1:${LOCAL_SOCKS_PORT}"
 username = ""
@@ -1849,7 +1910,7 @@ EOF
         q_peer="$(sh_quote "${peer_hp}")"
         cat > "${launcher}" <<EOF
 #!/usr/bin/env bash
-exec "${BIN_DIR}/anytls-client" --server ${q_peer} --password ${q_pass} --sni ${q_sni} --insecure -l "127.0.0.1:${LOCAL_SOCKS_PORT}"
+exec "${BIN_DIR}/anytls-client" --server ${q_peer} --password ${q_pass} --sni ${q_sni} --insecure -l "socks5://127.0.0.1:${LOCAL_SOCKS_PORT}"
 EOF
     fi
     chmod 700 "${launcher}"
@@ -2079,9 +2140,12 @@ cmd_install() {
         3) PROTO="udp" ;;
     esac
 
-    TARGET_IP="$(prompt_default "Target service IP on the foreign server" "127.0.0.1")"
-    TARGET_IP="$(strip_brackets "${TARGET_IP}")"
-    is_valid_host "${TARGET_IP}" || die "Invalid target IP."
+    # The real backend service is always local to the kharej (foreign) node in
+    # this script's topology, so this is not something the admin needs to be
+    # asked about on every install; it only matters when the service actually
+    # listens elsewhere on the kharej side, which can still be edited by hand
+    # afterwards in ${STATE_FILE} (TARGET_IP=...) followed by 'nexustunnel restart'.
+    TARGET_IP="127.0.0.1"
 
     # Save base state before core setup
     : > "${STATE_FILE}"
@@ -2175,17 +2239,28 @@ cmd_status() {
     else
         for u in "${all_units[@]}"; do
             local st pid mem
-            st="$(systemctl is-active "${u}" 2>/dev/null || echo "inactive")"
+            # systemctl is-active prints the real state (active/activating/
+            # failed/inactive/...) to stdout regardless of its exit code; it
+            # only exits 0 for "active". Capturing the exit code instead of
+            # the text (as "|| echo inactive" did) collapsed every other
+            # state — including a crashed ("failed") unit — into a generic
+            # "inactive", hiding the fact that the tunnel had actually crashed.
+            st="$(systemctl is-active "${u}" 2>/dev/null)"
+            [[ -n "${st}" ]] || st="unknown"
             pid="$(systemctl show -p MainPID --value "${u}" 2>/dev/null || echo "0")"
             mem="$(systemctl show -p MemoryCurrent --value "${u}" 2>/dev/null || echo "")"
             local color="${C_RED}"
-            [[ "${st}" == "active" ]] && color="${C_GREEN}"
-            [[ "${st}" == "activating" ]] && color="${C_YELLOW}"
+            case "${st}" in
+                active) color="${C_GREEN}" ;;
+                activating|reloading) color="${C_YELLOW}" ;;
+                failed) color="${C_RED}${C_BOLD}" ;;
+            esac
             local mem_str=""
             if [[ "${mem}" =~ ^[0-9]+$ && "${mem}" -gt 0 ]]; then
                 mem_str=" | RAM: $(( mem / 1024 / 1024 )) MB"
             fi
             printf "  - %-36s %s%s%s (PID: %s%s)\n" "${u}" "${color}" "${st}" "${C_RESET}" "${pid}" "${mem_str}"
+            [[ "${st}" == "failed" ]] && warn "    ${u} has crashed — see its log tail below, or run: journalctl -u ${u} -n 50 --no-pager"
         done
     fi
 
